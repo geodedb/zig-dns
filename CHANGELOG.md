@@ -19,6 +19,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   buffers start zeroed, so an unreported source reads as `AF_UNSPEC` and the
   datagram is discarded as spurious.
 
+## [0.1.30] - 2026-12-14
+
+### Changed
+
+- Converge on otel v0.1.31, carrying tls v0.1.29 and grpc-zig v0.1.17, alongside fips v0.1.4 (SONNY-6477).
+
 ## [0.1.29] - 2026-11-17
 
 ### Changed
