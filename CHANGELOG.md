@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.31] - 2026-12-21
+
+### Changed
+
+- Align cli v0.1.16, config v0.1.20, thread-pool v0.2.12, otel v0.1.32 for Geode (SONNY-6477). Includes serial operations when the pool is disabled (SONNY-4867).
+
 ### Fixed
 
 - `net_compat.Address.eql` no longer reaches `unreachable` (a process abort)
