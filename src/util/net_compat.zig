@@ -735,6 +735,103 @@ pub fn recv(sock: posix.socket_t, buf: []u8, flags: u32) RecvError!usize {
 // Address.eql across every family the union can hold (SONNY-6447)
 // ---------------------------------------------------------------------------
 
+/// Loopback DNS server for tests: takes one query over UDP or TCP on a second
+/// thread and sends back `replies`, each built from that query.
+pub const TestServer = struct {
+    address: Address,
+    sock: posix.socket_t,
+    replies: []const Reply,
+    thread: std.Thread,
+
+    /// The header and question of the query with the QR bit set, changed as
+    /// described by the fields.
+    pub const Reply = struct {
+        /// XORed onto the byte at offset `at` of the finished reply.
+        xor: u8 = 0,
+        at: usize = 0,
+        /// Without it the reply has QDCOUNT 0.
+        question: bool = true,
+        ancount: u8 = 0,
+        /// Appended after the question.
+        records: []const u8 = "",
+
+        pub fn build(self: Reply, query: []const u8, buf: []u8) []u8 {
+            var len: usize = 12;
+            if (self.question) {
+                while (query[len] != 0) len += 1 + query[len];
+                len += 5; // root label, QTYPE, QCLASS
+            }
+            @memcpy(buf[0..len], query[0..len]);
+            buf[2] |= 0x80;
+            buf[5] = @intFromBool(self.question);
+            @memset(buf[6..12], 0);
+            buf[7] = self.ancount;
+            @memcpy(buf[len..][0..self.records.len], self.records);
+            buf[self.at] ^= self.xor;
+            return buf[0 .. len + self.records.len];
+        }
+    };
+
+    /// `sock_type` is SOCK.DGRAM or SOCK.STREAM. `self` must not move until `stop`.
+    pub fn start(self: *TestServer, sock_type: u32, replies: []const Reply) !void {
+        if (native_os != .linux) return error.SkipZigTest;
+        const linux = std.os.linux;
+        const sock = try socket(posix.AF.INET, sock_type, 0);
+        errdefer close(sock);
+        // Also bounds accept(), so that stop() returns if no query arrives.
+        const timeout = posix.timeval{ .sec = 10, .usec = 0 };
+        try posix.setsockopt(sock, posix.SOL.SOCKET, posix.SO.RCVTIMEO, mem.asBytes(&timeout));
+        var address = Address.initIp4(.{ 127, 0, 0, 1 }, 0);
+        try bind(sock, &address.any, address.getOsSockLen());
+        if (sock_type == posix.SOCK.STREAM and posix.errno(linux.listen(sock, 1)) != .SUCCESS) return error.ListenFailed;
+        var len: posix.socklen_t = @sizeOf(Address);
+        if (posix.errno(linux.getsockname(sock, &address.any, &len)) != .SUCCESS) return error.GetSockNameFailed;
+        self.* = .{ .address = address, .sock = sock, .replies = replies, .thread = undefined };
+        self.thread = try std.Thread.spawn(.{}, run, .{ self, sock_type == posix.SOCK.STREAM });
+    }
+
+    pub fn stop(self: *TestServer) void {
+        self.thread.join();
+        close(self.sock);
+    }
+
+    fn run(self: *TestServer, stream: bool) void {
+        // A failure here shows up as a missing reply in the test.
+        (if (stream) self.serveTcp() else self.serveUdp()) catch {};
+    }
+
+    fn serveUdp(self: *TestServer) !void {
+        var query: [512]u8 = undefined;
+        var peer = mem.zeroes(Address);
+        var peer_len: posix.socklen_t = @sizeOf(Address);
+        const n = try recvfrom(self.sock, &query, 0, &peer.any, &peer_len);
+        for (self.replies) |reply| {
+            var buf: [1024]u8 = undefined;
+            _ = try sendto(self.sock, reply.build(query[0..n], &buf), 0, &peer.any, peer_len);
+        }
+    }
+
+    fn serveTcp(self: *TestServer) !void {
+        const rc = std.os.linux.accept4(self.sock, null, null, 0);
+        if (posix.errno(rc) != .SUCCESS) return error.AcceptFailed;
+        const stream = Stream{ .handle = @intCast(rc) };
+        defer stream.close();
+        var query: [514]u8 = undefined;
+        var n: usize = 0;
+        while (n < 2 or n < 2 + @as(usize, mem.readInt(u16, query[0..2], .big))) {
+            const got = try stream.read(query[n..]);
+            if (got == 0) return;
+            n += got;
+        }
+        for (self.replies) |reply| {
+            var buf: [1024]u8 = undefined;
+            const message = reply.build(query[2..n], buf[2..]);
+            mem.writeInt(u16, buf[0..2], @intCast(message.len), .big);
+            try stream.writeAll(buf[0 .. 2 + message.len]);
+        }
+    }
+};
+
 /// An address whose family field is `family` and whose remaining bytes are
 /// `fill`. Models what a receive path hands to `eql` when the kernel did not
 /// (or could not) write an IP source address.

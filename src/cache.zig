@@ -468,9 +468,11 @@ test "Cache get with interleaved types returns only requested type" {
     };
 
     // Interleave A and AAAA records for same domain
+    var rr_a2 = rr_a;
+    rr_a2.rdata = &[_]u8{ 5, 6, 7, 8 };
     try cache.put("example.com", rr_a);
     try cache.put("example.com", rr_aaaa);
-    try cache.put("example.com", rr_a);
+    try cache.put("example.com", rr_a2);
 
     // Query for A records only
     const a_entries = cache.get("example.com", .a, .in);
@@ -487,4 +489,56 @@ test "Cache get with interleaved types returns only requested type" {
     try std.testing.expect(aaaa_entries != null);
     try std.testing.expectEqual(@as(usize, 1), aaaa_entries.?.len);
     try std.testing.expectEqual(Type.aaaa, aaaa_entries.?[0].rtype);
+}
+
+fn testRecord(rtype: Type, rdata: []const u8) ResourceRecord {
+    return .{
+        .name = undefined,
+        .rtype = rtype,
+        .class = .in,
+        .ttl = 300,
+        .rdlength = @intCast(rdata.len),
+        .rdata = rdata,
+        .wire_length = 0,
+    };
+}
+
+test "SONNY-8428: Cache refuses address records of the wrong length" {
+    var cache = Cache.init(std.testing.allocator, 100);
+    defer cache.deinit();
+    const bytes = [_]u8{1} ** 17;
+    for ([_]Type{ .a, .aaaa }, [_]usize{ 4, 16 }) |rtype, valid_len| {
+        for ([_]usize{ 0, 3, 4, 5, 15, 16, 17 }) |len| {
+            if (len == valid_len) continue;
+            try cache.put("example.com", testRecord(rtype, bytes[0..len]));
+            try std.testing.expect(cache.get("example.com", rtype, .in) == null);
+        }
+        try cache.put("example.com", testRecord(rtype, bytes[0..valid_len]));
+        try std.testing.expectEqual(@as(usize, 1), cache.get("example.com", rtype, .in).?.len);
+    }
+}
+
+test "SONNY-8428: Cache keeps one copy of an identical record" {
+    var cache = Cache.init(std.testing.allocator, 100);
+    defer cache.deinit();
+    for ([_][]const u8{ "example.com", "EXAMPLE.com", "example.com" }) |name| {
+        try cache.put(name, testRecord(.a, &.{ 1, 2, 3, 4 }));
+        try cache.put(name, testRecord(.a, &.{ 5, 6, 7, 8 }));
+    }
+    try std.testing.expectEqual(@as(usize, 2), cache.get("example.com", .a, .in).?.len);
+
+    // An expired copy does not keep a fresh one out.
+    for (cache.entries[0..cache.count]) |*entry| entry.cached_at -= 1000;
+    try cache.put("example.com", testRecord(.a, &.{ 1, 2, 3, 4 }));
+    try std.testing.expectEqual(@as(usize, 1), cache.get("example.com", .a, .in).?.len);
+}
+
+test "SONNY-8428: Cache limits the records per name and type" {
+    var cache = Cache.init(std.testing.allocator, 1000);
+    defer cache.deinit();
+    for (0..200) |i| try cache.put("example.com", testRecord(.a, &.{ 192, 0, 2, @intCast(i) }));
+    try std.testing.expectEqual(@as(usize, 100), cache.get("example.com", .a, .in).?.len);
+    // Other names are not affected.
+    try cache.put("example.org", testRecord(.a, &.{ 192, 0, 2, 1 }));
+    try std.testing.expect(cache.get("example.org", .a, .in) != null);
 }

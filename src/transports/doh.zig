@@ -756,7 +756,9 @@ test "DoHTransport with MockHttpBackend GET" {
     defer http_mock.deinit();
 
     // Add a mock DNS response
-    const dns_response = [_]u8{ 0x00, 0x01, 0x81, 0x80 };
+    var dns_response = test_query.*;
+    dns_response[2] = 0x81;
+    dns_response[3] = 0x80;
     try http_mock.addResponse(200, &dns_response);
 
     var doh = try DoHTransport.init(allocator, .{
@@ -768,8 +770,7 @@ test "DoHTransport with MockHttpBackend GET" {
     defer doh.deinit();
 
     var ch = doh.channel();
-    const wire_req = [_]u8{ 0x00, 0x01, 0x01, 0x00 };
-    const response = try ch.query(&wire_req, 1000);
+    const response = try ch.query(test_query, 1000);
     defer allocator.free(response);
 
     try std.testing.expectEqualSlices(u8, &dns_response, response);
@@ -807,7 +808,9 @@ test "DoHTransport with MockHttpBackend POST" {
     var http_mock = MockHttpBackend.init(allocator);
     defer http_mock.deinit();
 
-    const dns_response = [_]u8{ 0x00, 0x01, 0x81, 0x80 };
+    var dns_response = test_query.*;
+    dns_response[2] = 0x81;
+    dns_response[3] = 0x80;
     try http_mock.addResponse(200, &dns_response);
 
     var doh = try DoHTransport.init(allocator, .{
@@ -819,8 +822,7 @@ test "DoHTransport with MockHttpBackend POST" {
     defer doh.deinit();
 
     var ch = doh.channel();
-    const wire_req = [_]u8{ 0x00, 0x01, 0x01, 0x00 };
-    const response = try ch.query(&wire_req, 1000);
+    const response = try ch.query(test_query, 1000);
     defer allocator.free(response);
 
     try std.testing.expectEqualSlices(u8, &dns_response, response);
@@ -853,4 +855,44 @@ test "DoHTransport response size cap" {
     var ch = doh.channel();
     const wire_req = [_]u8{ 0x00, 0x01, 0x01, 0x00 };
     try std.testing.expectError(error.MessageTooLarge, ch.query(&wire_req, 1000));
+}
+
+/// Query for example.com, A, IN with ID 1.
+const test_query = "\x00\x01\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01";
+
+/// One changed byte each: ID, QR bit, opcode, QDCOUNT, name, type, class.
+const test_mismatches = [_]struct { at: usize, xor: u8 }{
+    .{ .at = 1, .xor = 1 },
+    .{ .at = 2, .xor = 0x80 },
+    .{ .at = 2, .xor = 0x20 },
+    .{ .at = 5, .xor = 1 },
+    .{ .at = 13, .xor = 1 },
+    .{ .at = 26, .xor = 1 },
+    .{ .at = 28, .xor = 1 },
+};
+
+test "SONNY-8428: DoH rejects a reply that does not match its query" {
+    const allocator = std.testing.allocator;
+    for ([_]bool{ true, false }) |prefer_get| {
+        var http_mock = MockHttpBackend.init(allocator);
+        defer http_mock.deinit();
+        var doh = try DoHTransport.init(allocator, .{
+            .uri = "https://dns.example.com/dns-query",
+            .ca_pem = "test-ca",
+            .prefer_get = prefer_get,
+        }, http_mock.backend());
+        defer doh.deinit();
+        const ch = doh.channel();
+
+        for (test_mismatches) |change| {
+            var reply = test_query.*;
+            reply[2] |= 0x80;
+            reply[change.at] ^= change.xor;
+            try http_mock.addResponse(200, &reply);
+            if (ch.query(test_query, 1000)) |response| {
+                allocator.free(response);
+                return error.TestUnexpectedResult;
+            } else |err| try std.testing.expectEqual(error.ResponseMismatch, err);
+        }
+    }
 }

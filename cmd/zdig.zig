@@ -1361,3 +1361,35 @@ test "addressMatches: IPv4 vs IPv6 family mismatch does not match" {
     const addr_v6 = net_compat.Address.initIp6(.{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 192, 168, 1, 1 }, 53, 0, 0);
     try testing.expect(!addressMatches(&addr_v4.any, &addr_v6.any));
 }
+
+test "SONNY-8428: zdig accepts only the reply that matches its query" {
+    const allocator = testing.allocator;
+    const query = try dns.message.buildQuery(allocator, 0x1234, "example.com", .a, .in, true, false);
+    defer allocator.free(query);
+    // Changed ID, QR bit, name and type.
+    const mismatches = [_]net_compat.TestServer.Reply{
+        .{ .at = 1, .xor = 1 },
+        .{ .at = 2, .xor = 0x80 },
+        .{ .at = 13, .xor = 1 },
+        .{ .at = 26, .xor = 1 },
+    };
+
+    {
+        // UDP: the others are ignored until the answer arrives.
+        var server: net_compat.TestServer = undefined;
+        try server.start(std.posix.SOCK.DGRAM, &(mismatches ++ [_]net_compat.TestServer.Reply{.{ .at = 13, .xor = 0x20 }}));
+        defer server.stop();
+        const response = try sendUdp(allocator, server.address, query, 5);
+        defer allocator.free(response);
+        try testing.expectEqualStrings("Example", response[13..20]);
+    }
+    for (&mismatches) |*reply| {
+        var server: net_compat.TestServer = undefined;
+        try server.start(std.posix.SOCK.STREAM, reply[0..1]);
+        defer server.stop();
+        if (sendTcp(allocator, server.address, query, 5)) |response| {
+            allocator.free(response);
+            return error.TestUnexpectedResult;
+        } else |err| try testing.expectEqual(error.ResponseMismatch, @as(anyerror, err));
+    }
+}

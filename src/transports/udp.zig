@@ -144,3 +144,42 @@ test "REL-3: remainingBudgetMs shrinks toward the deadline and then expires" {
     // Past the deadline is expired.
     try std.testing.expectEqual(@as(?u32, null), remainingBudgetMs(1000, 9000, 5000));
 }
+
+/// Query for example.com, A, IN with ID 1.
+const test_query = "\x00\x01\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01";
+
+/// One changed byte each: ID, QR bit, opcode, QDCOUNT, name, type, class.
+const test_mismatches = [_]net.TestServer.Reply{
+    .{ .at = 1, .xor = 1 },
+    .{ .at = 2, .xor = 0x80 },
+    .{ .at = 2, .xor = 0x20 },
+    .{ .at = 5, .xor = 1 },
+    .{ .at = 13, .xor = 1 },
+    .{ .at = 26, .xor = 1 },
+    .{ .at = 28, .xor = 1 },
+};
+
+test "SONNY-8428: UDP query waits for the reply that matches its query" {
+    var server: net.TestServer = undefined;
+    // Every mismatch first, then the answer with other letter case.
+    try server.start(std.posix.SOCK.DGRAM, &(test_mismatches ++ [_]net.TestServer.Reply{.{ .at = 13, .xor = 0x20 }}));
+    defer server.stop();
+    var udp = try UdpTransport.init(std.testing.allocator, "127.0.0.1", server.address.getPort());
+
+    const response = try udp.channel().query(test_query, 5000);
+    defer std.testing.allocator.free(response);
+    try std.testing.expectEqualSlices(u8, "\x00\x01\x81\x00", response[0..4]);
+    try std.testing.expectEqualStrings("Example", response[13..20]);
+}
+
+test "SONNY-8428: UDP query times out when no reply matches" {
+    var server: net.TestServer = undefined;
+    try server.start(std.posix.SOCK.DGRAM, &test_mismatches);
+    defer server.stop();
+    var udp = try UdpTransport.init(std.testing.allocator, "127.0.0.1", server.address.getPort());
+
+    if (udp.channel().query(test_query, 300)) |response| {
+        std.testing.allocator.free(response);
+        return error.TestUnexpectedResult;
+    } else |err| try std.testing.expectEqual(error.Timeout, err);
+}

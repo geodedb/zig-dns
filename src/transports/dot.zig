@@ -742,3 +742,50 @@ test "DoTTransport without backend" {
     const ch = transport.channel();
     try std.testing.expectError(error.NoTlsBackend, ch.query(&[_]u8{ 0x00, 0x01 }, 1000));
 }
+
+/// Query for example.com, A, IN with ID 1.
+const test_query = "\x00\x01\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01";
+
+/// One changed byte each: ID, QR bit, opcode, QDCOUNT, name, type, class.
+const test_mismatches = [_]struct { at: usize, xor: u8 }{
+    .{ .at = 1, .xor = 1 },
+    .{ .at = 2, .xor = 0x80 },
+    .{ .at = 2, .xor = 0x20 },
+    .{ .at = 5, .xor = 1 },
+    .{ .at = 13, .xor = 1 },
+    .{ .at = 26, .xor = 1 },
+    .{ .at = 28, .xor = 1 },
+};
+
+test "SONNY-8428: DoT closes the connection after a reply that does not match" {
+    const allocator = std.testing.allocator;
+    for (test_mismatches) |change| {
+        var mock = MockTlsBackend.init(allocator);
+        defer mock.deinit();
+        var reply = test_query.*;
+        reply[2] |= 0x80;
+        reply[13] ^= 0x20; // Other letter case is not a mismatch.
+        try mock.addResponse(&reply);
+        reply[change.at] ^= change.xor;
+        try mock.addResponse(&reply);
+
+        var dot = try DoTTransport.initWithBackend(allocator, .{
+            .server_name = "dns.example.com",
+            .addr = .{ .host = "1.2.3.4", .port = 853 },
+            .ca_pem = "",
+            .use_system_ca = true,
+            .alpn_dot = "dot",
+        }, mock.backend());
+        defer dot.deinit();
+        const ch = dot.channel();
+
+        allocator.free(try ch.query(test_query, 5000));
+        try std.testing.expect(dot.connection != null);
+        if (ch.query(test_query, 5000)) |response| {
+            allocator.free(response);
+            return error.TestUnexpectedResult;
+        } else |err| try std.testing.expectEqual(error.ResponseMismatch, err);
+        try std.testing.expect(dot.connection == null);
+        try std.testing.expect(!mock.is_connected);
+    }
+}

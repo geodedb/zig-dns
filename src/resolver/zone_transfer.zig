@@ -1628,3 +1628,99 @@ test "GAP-0868: unauthenticated transfer loop still works when auth disabled" {
     var zone = result.zone.?;
     defer zone.deinit();
 }
+
+const TestReply = net.TestServer.Reply;
+// Records with the owner written out, so they are valid without a question.
+const test_owner = "\x07example\x03com\x00";
+const test_soa = "\x00\x06\x00\x01\x00\x00\x00\x3c\x00\x16" ++ &testSoaRdata(7);
+const test_a = "\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\xc0\x00\x02\x01";
+const test_zone_records = test_owner ++ test_soa ++ test_owner ++ test_a ++ test_owner ++ test_soa;
+const test_client_config = ZoneTransferConfig{
+    .require_auth = false,
+    .warn_unauthenticated = false,
+    .timeout_ms = 5000,
+};
+
+/// Replies that are not the start of a transfer of example.com: one changed
+/// byte in the ID, QR bit, name or type; no question; first record not a SOA;
+/// SOA of another zone.
+const test_bad_first_replies = [_]TestReply{
+    .{ .at = 1, .xor = 1, .ancount = 3, .records = test_zone_records },
+    .{ .at = 2, .xor = 0x80, .ancount = 3, .records = test_zone_records },
+    .{ .at = 13, .xor = 1, .ancount = 3, .records = test_zone_records },
+    .{ .at = 26, .xor = 2, .ancount = 3, .records = test_zone_records },
+    .{ .question = false, .ancount = 3, .records = test_zone_records },
+    .{ .ancount = 4, .records = test_owner ++ test_a ++ test_zone_records },
+    .{ .ancount = 3, .records = "\x07example\x03net\x00" ++ test_soa ++ test_owner ++ test_a ++ test_owner ++ test_soa },
+};
+
+fn testAxfr(replies: []const TestReply) !TransferResult {
+    var server: net.TestServer = undefined;
+    try server.start(std.posix.SOCK.STREAM, replies);
+    defer server.stop();
+    var client = ZoneTransferClient.init(std.testing.allocator, test_client_config);
+    return client.axfr("example.com", "127.0.0.1", server.address.getPort());
+}
+
+fn testIxfr(replies: []const TestReply) !IxfrResult {
+    var server: net.TestServer = undefined;
+    try server.start(std.posix.SOCK.STREAM, replies);
+    defer server.stop();
+    var client = ZoneTransferClient.init(std.testing.allocator, test_client_config);
+    return client.ixfr("example.com", 7, "127.0.0.1", server.address.getPort());
+}
+
+test "SONNY-8428: AXFR accepts only messages that belong to the transfer" {
+    // Later messages may leave out the question (RFC 5936 Section 2.2.1).
+    // The first one here repeats the name with other letter case.
+    {
+        const result = try testAxfr(&.{
+            .{ .at = 13, .xor = 0x20, .ancount = 2, .records = "\x07EXAMPLE\x03com\x00" ++ test_soa ++ test_owner ++ test_a },
+            .{ .ancount = 1, .records = test_owner ++ test_a },
+            .{ .question = false, .ancount = 1, .records = test_owner ++ test_soa },
+        });
+        var zone = result.zone.?;
+        defer zone.deinit();
+        try std.testing.expectEqual(@as(usize, 3), result.record_count);
+        try std.testing.expectEqual(@as(u32, 7), zone.serial);
+    }
+
+    const first = TestReply{ .ancount = 2, .records = test_owner ++ test_soa ++ test_owner ++ test_a };
+    const last = test_owner ++ test_soa;
+    var cases: [test_bad_first_replies.len + 4][2]TestReply = undefined;
+    for (test_bad_first_replies, cases[0..test_bad_first_replies.len]) |bad, *case| case.* = .{ bad, .{} };
+    // Good first message, then changed ID, QR bit, name; changed ID without question.
+    cases[test_bad_first_replies.len..].* = .{
+        .{ first, .{ .at = 1, .xor = 1, .ancount = 1, .records = last } },
+        .{ first, .{ .at = 2, .xor = 0x80, .ancount = 1, .records = last } },
+        .{ first, .{ .at = 13, .xor = 1, .ancount = 1, .records = last } },
+        .{ first, .{ .at = 1, .xor = 1, .question = false, .ancount = 1, .records = last } },
+    };
+    for (&cases, 0..) |*case, i| {
+        if (testAxfr(case)) |result| {
+            var zone = result.zone.?;
+            zone.deinit();
+            std.debug.print("AXFR case {d} was accepted\n", .{i});
+            return error.TestUnexpectedResult;
+        } else |err| try std.testing.expect(err == error.ResponseMismatch or err == error.InvalidResponse);
+    }
+}
+
+test "SONNY-8428: IXFR accepts only a reply that belongs to the transfer" {
+    {
+        const result = try testIxfr(&.{.{ .ancount = 1, .records = test_owner ++ test_soa }});
+        var changeset = result.changeset.?;
+        defer changeset.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(u32, 7), result.new_serial);
+    }
+    for (&test_bad_first_replies, 0..) |*bad, i| {
+        if (testIxfr(bad[0..1])) |result| {
+            if (result.changeset) |c| {
+                var changeset = c;
+                changeset.deinit(std.testing.allocator);
+            }
+            std.debug.print("IXFR case {d} was accepted\n", .{i});
+            return error.TestUnexpectedResult;
+        } else |err| try std.testing.expect(err == error.ResponseMismatch or err == error.InvalidResponse);
+    }
+}

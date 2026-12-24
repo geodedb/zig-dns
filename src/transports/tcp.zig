@@ -91,3 +91,37 @@ test "TcpTransport init" {
     var transport = try TcpTransport.init(allocator, "8.8.8.8", 53);
     _ = transport.channel();
 }
+
+/// Query for example.com, A, IN with ID 1.
+const test_query = "\x00\x01\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01";
+
+/// One changed byte each: ID, QR bit, opcode, QDCOUNT, name, type, class.
+const test_mismatches = [_]net.TestServer.Reply{
+    .{ .at = 1, .xor = 1 },
+    .{ .at = 2, .xor = 0x80 },
+    .{ .at = 2, .xor = 0x20 },
+    .{ .at = 5, .xor = 1 },
+    .{ .at = 13, .xor = 1 },
+    .{ .at = 26, .xor = 1 },
+    .{ .at = 28, .xor = 1 },
+};
+
+test "SONNY-8428: TCP query rejects a reply that does not match its query" {
+    for (&test_mismatches) |*reply| {
+        var server: net.TestServer = undefined;
+        try server.start(std.posix.SOCK.STREAM, reply[0..1]);
+        defer server.stop();
+        var tcp = try TcpTransport.init(std.testing.allocator, "127.0.0.1", server.address.getPort());
+        if (tcp.channel().query(test_query, 5000)) |response| {
+            std.testing.allocator.free(response);
+            return error.TestUnexpectedResult;
+        } else |err| try std.testing.expectEqual(error.ResponseMismatch, err);
+    }
+
+    // The same reply with other letter case is accepted.
+    var server: net.TestServer = undefined;
+    try server.start(std.posix.SOCK.STREAM, &.{.{ .at = 13, .xor = 0x20 }});
+    defer server.stop();
+    var tcp = try TcpTransport.init(std.testing.allocator, "127.0.0.1", server.address.getPort());
+    std.testing.allocator.free(try tcp.channel().query(test_query, 5000));
+}

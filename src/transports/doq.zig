@@ -589,9 +589,13 @@ test "GAP-0871: queryImpl enforces response message ID == 0 (RFC 9250)" {
     defer mock.deinit();
 
     // Response carrying message ID 0x0007 violates RFC 9250 section 4.2.1.
-    try mock.addResponse(&[_]u8{ 0x00, 0x07, 0x81, 0x80 });
+    var reply = test_query.*;
+    reply[1] = 0x07;
+    reply[2] = 0x81;
+    try mock.addResponse(&reply);
     // A compliant response with ID 0 must still be accepted.
-    try mock.addResponse(&[_]u8{ 0x00, 0x00, 0x81, 0x80 });
+    reply[1] = 0;
+    try mock.addResponse(&reply);
 
     var doq_transport = try DoQTransport.init(allocator, .{
         .server_name = "dns.example.com",
@@ -602,13 +606,12 @@ test "GAP-0871: queryImpl enforces response message ID == 0 (RFC 9250)" {
     defer doq_transport.deinit();
 
     var ch = doq_transport.channel();
-    const wire_req = [_]u8{ 0x12, 0x34, 0x01, 0x00 };
 
-    try std.testing.expectError(error.InvalidMessageId, ch.query(&wire_req, 1000));
+    try std.testing.expectError(error.InvalidMessageId, ch.query(test_query, 1000));
 
-    const ok = try ch.query(&wire_req, 1000);
+    const ok = try ch.query(test_query, 1000);
     defer allocator.free(ok);
-    try std.testing.expectEqualSlices(u8, &[_]u8{ 0x00, 0x00, 0x81, 0x80 }, ok);
+    try std.testing.expectEqualSlices(u8, &reply, ok);
 }
 
 test "GAP-0854: DoQ init requires CA trust configuration" {
@@ -735,4 +738,49 @@ test "MockDoQ stream frame verification" {
     defer allocator.free(resp);
 
     try std.testing.expect(try mock.verifyLastStreamFrame());
+}
+
+/// Query for example.com, A, IN with ID 1.
+const test_query = "\x00\x01\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01";
+
+/// One changed byte each: ID, QR bit, opcode, QDCOUNT, name, type, class.
+const test_mismatches = [_]struct { at: usize, xor: u8 }{
+    .{ .at = 1, .xor = 1 },
+    .{ .at = 2, .xor = 0x80 },
+    .{ .at = 2, .xor = 0x20 },
+    .{ .at = 5, .xor = 1 },
+    .{ .at = 13, .xor = 1 },
+    .{ .at = 26, .xor = 1 },
+    .{ .at = 28, .xor = 1 },
+};
+
+test "SONNY-8428: DoQ closes the connection after a reply that does not match" {
+    if (!feature_doq) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    // The first change is the ID, which has its own error.
+    for (test_mismatches, 0..) |change, i| {
+        var mock = MockQuicBackend.init(allocator);
+        defer mock.deinit();
+        var reply = test_query.*;
+        reply[1] = 0; // RFC 9250 Section 4.2.1
+        reply[2] |= 0x80;
+        reply[change.at] ^= change.xor;
+        try mock.addResponse(&reply);
+
+        var doq_transport = try DoQTransport.init(allocator, .{
+            .server_name = "dns.example.com",
+            .addr = .{ .host = "1.2.3.4", .port = 853 },
+            .ca_pem = "test-ca",
+            .alpn_doq = "doq",
+        }, mock.backend());
+        defer doq_transport.deinit();
+
+        const expected: anyerror = if (i == 0) error.InvalidMessageId else error.ResponseMismatch;
+        if (doq_transport.channel().query(test_query, 1000)) |response| {
+            allocator.free(response);
+            return error.TestUnexpectedResult;
+        } else |err| try std.testing.expectEqual(expected, err);
+        try std.testing.expect(!doq_transport.connected);
+    }
 }

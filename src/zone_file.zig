@@ -1156,3 +1156,20 @@ test "SONNY-8428: a lone trailing quote is an error" {
         } else |_| {}
     }
 }
+
+test "SONNY-8428: an unterminated quoted string is an error" {
+    for ([_][]const u8{
+        "www.example.com. IN TXT \"abc",
+        "www.example.com. IN TXT \"abc\" \"def",
+        "www.example.com. IN TXT abc \"",
+        "www.example.com. IN CAA 0 issue \"ca.example",
+    }) |content| {
+        var parser = ZoneParser.init(std.testing.allocator);
+        defer parser.deinit();
+        if (parser.parse(content)) |parsed| {
+            var zone = parsed;
+            zone.deinit();
+            return error.TestUnexpectedResult;
+        } else |err| try std.testing.expectEqual(error.InvalidRData, err);
+    }
+}

@@ -1063,3 +1063,18 @@ test "SONNY-8428: putRecord keeps one copy of an identical record" {
     const entry = cache.get("example.com", .a, .in).?;
     try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 4, 1, 2, 3, 4, 0, 4, 5, 6, 7, 8 }, entry.rdata);
 }
+
+test "SONNY-8428: putRecord limits the records per name and type" {
+    var mock_clock = clock_mod.MockClock.init();
+    var cache = DnsCache.init(std.testing.allocator, .{}, mock_clock.clock());
+    defer cache.deinit();
+
+    for (0..200) |i| try cache.putRecord("example.com", .a, .in, &[_]u8{ 192, 0, 2, @intCast(i) }, 300);
+
+    var it = PackedRdataIterator.init(cache.get("example.com", .a, .in).?.rdata);
+    var count: u8 = 0;
+    while (it.next()) |rdata| : (count += 1) {
+        try std.testing.expectEqualSlices(u8, &[_]u8{ 192, 0, 2, count }, rdata);
+    }
+    try std.testing.expectEqual(@as(u8, 100), count);
+}

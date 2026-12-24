@@ -604,3 +604,57 @@ test "SONNY-8428: truncated response is freed when the TCP retry fails" {
 
     try std.testing.expectError(error.NoResponse, resolver.resolve("example.com", .a));
 }
+
+test "SONNY-8428: StubResolver waits for the reply that matches its query" {
+    const allocator = std.testing.allocator;
+    var server: net.TestServer = undefined;
+    // Changed ID, QR bit, name and type, then the answer with other letter case.
+    try server.start(std.posix.SOCK.DGRAM, &.{
+        .{ .at = 1, .xor = 1 },
+        .{ .at = 2, .xor = 0x80 },
+        .{ .at = 13, .xor = 1 },
+        .{ .at = 26, .xor = 1 },
+        .{ .at = 13, .xor = 0x20 },
+    });
+    defer server.stop();
+    var resolver = try StubResolver.init(allocator, .{ .servers = &.{} });
+    defer resolver.deinit();
+
+    var buf: [message_mod.max_query_size]u8 = undefined;
+    const query = try message_mod.buildQueryBuf(&buf, 0x1234, "example.com", .a, .in, true, false);
+    const response = try resolver.sendQuery(query, .{ .address = server.address });
+    defer allocator.free(response);
+    try std.testing.expectEqualSlices(u8, "\x12\x34\x81\x00", response[0..4]);
+    try std.testing.expectEqualStrings("Example", response[13..20]);
+}
+
+test "SONNY-8428: StubResolver returns an error reply without a question" {
+    const allocator = std.testing.allocator;
+    var resolver = try StubResolver.initWithServer(allocator, "192.0.2.1");
+    defer resolver.deinit();
+
+    const Mock = struct {
+        rcode: u8,
+        fn respond(ctx: ?*anyopaque, query: []const u8, _: ServerAddress, alloc: std.mem.Allocator) anyerror![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            const reply = net.TestServer.Reply{ .question = false, .at = 3, .xor = self.rcode };
+            var buf: [512]u8 = undefined;
+            return alloc.dupe(u8, reply.build(query, &buf));
+        }
+    };
+    var mock = Mock{ .rcode = 0 };
+    resolver.setMockResponder(Mock.respond, &mock);
+
+    // FORMERR, SERVFAIL, NOTIMP, REFUSED
+    for ([_]u8{ 1, 2, 4, 5 }) |rcode| {
+        mock.rcode = rcode;
+        const msg = try resolver.resolve("example.com", .a);
+        defer allocator.free(msg.data);
+        try std.testing.expectEqual(rcode, @intFromEnum(msg.header.rcode));
+    }
+    // NOERROR and NXDOMAIN say something about a name, so they must repeat it.
+    for ([_]u8{ 0, 3 }) |rcode| {
+        mock.rcode = rcode;
+        try std.testing.expectError(error.NoResponse, resolver.resolve("example.com", .a));
+    }
+}

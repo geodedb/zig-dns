@@ -2617,3 +2617,26 @@ test "SONNY-8428: failed name server lookups count against max_queries" {
         try std.testing.expect(test_query_count <= 8);
     }
 }
+
+test "SONNY-8428: RecursiveResolver waits for the reply that matches its query" {
+    const allocator = std.testing.allocator;
+    var server: net.TestServer = undefined;
+    // Changed ID, QR bit, name and type, then the answer with other letter case.
+    try server.start(std.posix.SOCK.DGRAM, &.{
+        .{ .at = 1, .xor = 1 },
+        .{ .at = 2, .xor = 0x80 },
+        .{ .at = 13, .xor = 1 },
+        .{ .at = 26, .xor = 1 },
+        .{ .at = 13, .xor = 0x20 },
+    });
+    defer server.stop();
+    var resolver = try RecursiveResolver.init(allocator, .{});
+    defer resolver.deinit();
+
+    var buf: [message_mod.max_query_size]u8 = undefined;
+    const query = try message_mod.buildQueryBuf(&buf, 0x1234, "example.com", .a, .in, true, false);
+    const response = try resolver.sendQuery(query, .{ .address = server.address });
+    defer allocator.free(response);
+    try std.testing.expectEqualSlices(u8, "\x12\x34\x81\x00", response[0..4]);
+    try std.testing.expectEqualStrings("Example", response[13..20]);
+}
