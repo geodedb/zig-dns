@@ -717,11 +717,12 @@ pub const PooledTcpTransport = struct {
             total_read += n;
         }
 
-        self.pool.release(handle, true, wire_req.len + 2, resp_len + 2);
+        self.pool.release(handle, true, wire_req.len + 2, @as(u64, resp_len) + 2);
         return response;
     }
 
-    /// Send multiple queries with pipelining
+    /// Send multiple queries with pipelining. The result has one response per
+    /// query, at the same index, whatever order the server answers in.
     pub fn queryBatch(self: *Self, queries: []const []const u8, timeout_ms: u32) ![]?[]u8 {
         var handle = try self.pool.acquire(self.server_key, timeout_ms);
         errdefer self.pool.release(handle, false, 0, 0);
@@ -767,7 +768,7 @@ pub const PooledTcpTransport = struct {
         }
 
         // Receive all responses
-        for (responses) |*resp| {
+        for (0..queries.len) |_| {
             // Read response length
             var resp_len_buf: [2]u8 = undefined;
             try io.readExactWithTimeout(handle.fd, &resp_len_buf, timeout_ms);
@@ -787,8 +788,15 @@ pub const PooledTcpTransport = struct {
                 total_read += n;
             }
 
-            resp.* = response;
-            total_recv += resp_len + 2;
+            // Responses may arrive in any order (RFC 7766 Section 6.2.1.1):
+            // match them to the unanswered queries by message ID.
+            const slot = for (queries, responses) |q, *resp| {
+                if (resp.* == null and q.len >= 2 and response.len >= 2 and
+                    std.mem.eql(u8, q[0..2], response[0..2])) break resp;
+            } else return error.ResponseIdMismatch;
+
+            slot.* = response;
+            total_recv += @as(u64, resp_len) + 2;
         }
 
         self.pool.release(handle, true, total_sent, total_recv);
@@ -1177,5 +1185,73 @@ test "SONNY-8428: queryBatch cleans up on every allocation failure" {
         std.testing.allocator.free(responses);
         try std.testing.expectEqual(ConnectionState.idle, ctx.pool.connections.items[0].state);
         break;
+    }
+}
+
+test "SONNY-8428: queryBatch returns each response at the index of its query" {
+    var ctx: TestPooledTransport = undefined;
+    // RFC 7766 Section 6.2.1.1: the server may answer in any order.
+    try ctx.init("\x00\x04\x00\x02\x80\x00" ++ "\x00\x04\x00\x01\x80\x00");
+    defer ctx.deinit();
+    var transport = try ctx.transport(std.testing.allocator);
+
+    const queries = [_][]const u8{ "\x00\x01\x01\x00", "\x00\x02\x01\x00" };
+    const responses = try transport.queryBatch(&queries, 1000);
+    defer {
+        for (responses) |r| std.testing.allocator.free(r.?);
+        std.testing.allocator.free(responses);
+    }
+    for (queries, responses) |q, r| try std.testing.expectEqualSlices(u8, q[0..2], r.?[0..2]);
+}
+
+test "SONNY-8428: queryBatch rejects a response that answers none of its queries" {
+    const queries = [_][]const u8{ "\x00\x01\x01\x00", "\x00\x02\x01\x00" };
+    // Unknown ID, repeated ID, and a message too short to carry an ID.
+    for ([_][]const u8{
+        "\x00\x04\x00\x01\x80\x00" ++ "\x00\x04\x00\x09\x80\x00",
+        "\x00\x04\x00\x01\x80\x00" ++ "\x00\x04\x00\x01\x80\x00",
+        "\x00\x04\x00\x01\x80\x00" ++ "\x00\x01\x00",
+    }) |replies| {
+        var ctx: TestPooledTransport = undefined;
+        try ctx.init(replies);
+        defer ctx.deinit();
+        var transport = try ctx.transport(std.testing.allocator);
+
+        if (transport.queryBatch(&queries, 1000)) |responses| {
+            for (responses) |r| if (r) |resp| std.testing.allocator.free(resp);
+            std.testing.allocator.free(responses);
+            return error.TestUnexpectedResult;
+        } else |err| {
+            try std.testing.expectEqual(error.ResponseIdMismatch, err);
+        }
+        try std.testing.expectEqual(ConnectionState.closed, ctx.pool.connections.items[0].state);
+    }
+}
+
+test "SONNY-8428: responses of the maximum message size are counted correctly" {
+    const allocator = std.testing.allocator;
+    const reply = try allocator.alloc(u8, 2 + max_message_size);
+    defer allocator.free(reply);
+    @memset(reply, 0);
+    std.mem.writeInt(u16, reply[0..2], max_message_size, .big);
+    reply[3] = 1; // ID 1
+
+    {
+        var ctx: TestPooledTransport = undefined;
+        try ctx.init(reply);
+        defer ctx.deinit();
+        var transport = try ctx.transport(allocator);
+        allocator.free(try transport.query("\x00\x01\x01\x00", 1000));
+        try std.testing.expectEqual(@as(u64, reply.len), ctx.pool.connections.items[0].stats.bytes_received);
+    }
+    {
+        var ctx: TestPooledTransport = undefined;
+        try ctx.init(reply);
+        defer ctx.deinit();
+        var transport = try ctx.transport(allocator);
+        const responses = try transport.queryBatch(&.{"\x00\x01\x01\x00"}, 1000);
+        defer allocator.free(responses);
+        allocator.free(responses[0].?);
+        try std.testing.expectEqual(@as(u64, reply.len), ctx.pool.connections.items[0].stats.bytes_received);
     }
 }
