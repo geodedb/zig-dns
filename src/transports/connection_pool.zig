@@ -522,6 +522,11 @@ pub const ConnectionPool = struct {
     }
 };
 
+/// Whether a DNS message carries the given ID.
+fn hasId(message: []const u8, id: u16) bool {
+    return message.len >= 2 and std.mem.readInt(u16, message[0..2], .big) == id;
+}
+
 /// Pipelined query batch
 pub const PipelinedBatch = struct {
     allocator: std.mem.Allocator,
@@ -599,56 +604,47 @@ pub const PipelinedBatch = struct {
             try io.writeAllWithTimeout(fd, send_buf, timeout_ms);
         }
 
-        // Receive all responses in order
-        outer: for (self.queries.items) |*q| {
-            // Read response length with timeout
-            var resp_len_buf: [2]u8 = undefined;
-            var len_read: usize = 0;
-            while (len_read < 2) {
-                const n = io.readWithTimeout(fd, resp_len_buf[len_read..], timeout_ms) catch |err| {
-                    q.err = err;
-                    q.completed = true;
-                    continue :outer;
-                };
-                if (n == 0) {
-                    q.err = error.ConnectionClosed;
-                    q.completed = true;
-                    continue :outer;
-                }
-                len_read += n;
-            }
-            const resp_len = std.mem.readInt(u16, &resp_len_buf, .big);
-            if (resp_len == 0 or resp_len > max_message_size) {
-                q.err = error.MessageTooLarge;
-                q.completed = true;
-                continue :outer;
-            }
+        // Forget the results of an earlier execute().
+        for (self.queries.items) |*q| {
+            if (q.response) |r| self.allocator.free(r);
+            q.response = null;
+            q.err = null;
+            q.completed = false;
+        }
 
-            // Read response
-            const response = self.allocator.alloc(u8, resp_len) catch |err| {
-                q.err = err;
-                q.completed = true;
-                continue :outer;
+        // Responses may arrive in any order (RFC 7766 Section 6.2.1.1): match
+        // them to the open queries by ID. After a failed read the position in
+        // the stream is lost, so the error applies to every open query.
+        for (0..self.queries.items.len) |_| {
+            const response = self.readResponse(fd, timeout_ms) catch |err| return self.failOpenQueries(err);
+            const q = for (self.queries.items) |*q| {
+                if (!q.completed and hasId(response, q.id)) break q;
+            } else {
+                self.allocator.free(response);
+                return self.failOpenQueries(error.ResponseIdMismatch);
             };
-
-            var total_read: usize = 0;
-            while (total_read < resp_len) {
-                const n = io.readWithTimeout(fd, response[total_read..], timeout_ms) catch |err| {
-                    q.err = err;
-                    q.completed = true;
-                    self.allocator.free(response);
-                    continue :outer;
-                };
-                if (n == 0) {
-                    q.err = error.ConnectionClosed;
-                    q.completed = true;
-                    self.allocator.free(response);
-                    continue :outer;
-                }
-                total_read += n;
-            }
-
             q.response = response;
+            q.completed = true;
+        }
+    }
+
+    /// Read one length-prefixed response. The caller owns the result.
+    fn readResponse(self: *Self, fd: std.posix.fd_t, timeout_ms: u32) ![]u8 {
+        var resp_len_buf: [2]u8 = undefined;
+        try io.readExactWithTimeout(fd, &resp_len_buf, timeout_ms);
+        const resp_len = std.mem.readInt(u16, &resp_len_buf, .big);
+        if (resp_len == 0 or resp_len > max_message_size) return error.MessageTooLarge;
+
+        const response = try self.allocator.alloc(u8, resp_len);
+        errdefer self.allocator.free(response);
+        try io.readExactWithTimeout(fd, response, timeout_ms);
+        return response;
+    }
+
+    fn failOpenQueries(self: *Self, err: anyerror) void {
+        for (self.queries.items) |*q| {
+            if (q.completed) continue;
+            q.err = err;
             q.completed = true;
         }
     }
@@ -718,6 +714,10 @@ pub const PooledTcpTransport = struct {
             const n = try io.readWithTimeout(handle.fd, response[total_read..], timeout_ms);
             if (n == 0) return error.ConnectionClosed;
             total_read += n;
+        }
+
+        if (wire_req.len < 2 or !hasId(response, std.mem.readInt(u16, wire_req[0..2], .big))) {
+            return error.ResponseIdMismatch;
         }
 
         self.pool.release(handle, true, wire_req.len + 2, @as(u64, resp_len) + 2);
