@@ -326,7 +326,6 @@ pub const RecursiveResolver = struct {
             );
             const response = qr.response;
             defer self.allocator.free(response);
-            state.query_count += 1;
 
             // Reuse the already-parsed Message from queryWithRetry (PF-19)
             const msg = qr.msg;
@@ -649,6 +648,9 @@ pub const RecursiveResolver = struct {
         // Try servers in order
         const max_tries = @min(servers.len, self.config.max_server_attempts);
         for (servers[0..max_tries]) |server| {
+            // Every query sent counts, whether or not it gets a usable answer.
+            if (state.query_count >= self.config.max_queries) return error.MaxQueriesExceeded;
+            state.query_count += 1;
             const response = self.sendQuery(query, server) catch |err| switch (err) {
                 // OOM is fatal and must not be silently degraded to NoResponse;
                 // re-raise it like the stub resolver does (REL-4).
@@ -886,16 +888,15 @@ pub const RecursiveResolver = struct {
             .cname_chain = .empty,
         };
         defer child_state.deinit(self.allocator);
+        // Propagate the child's query_count back to the parent, also when the
+        // child fails, so the global budget covers all NS resolutions.
+        defer parent_state.query_count = child_state.query_count;
 
         const result = self.resolveIterative(&child_state) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return null,
         };
         defer if (result.answer) |a| self.allocator.free(a);
-
-        // Propagate the child's query_count back to the parent so the
-        // global budget is properly consumed across all NS resolutions.
-        parent_state.query_count = child_state.query_count;
 
         if (result.status != .success) {
             return null;
