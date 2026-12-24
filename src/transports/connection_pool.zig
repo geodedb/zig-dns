@@ -43,7 +43,8 @@ pub const PoolConfig = struct {
     idle_timeout_ms: u32 = 30_000,
     /// Maximum connection lifetime (ms)
     max_connection_age_ms: u32 = 300_000, // 5 minutes
-    /// Enable pipelining (multiple queries per connection)
+    /// Enable pipelining (multiple queries per connection). This applies to
+    /// PooledConnection.canPipeline; acquire() never shares a connection.
     enable_pipelining: bool = true,
     /// Maximum pipelined queries per connection
     max_pipelined_queries: u16 = 10,
@@ -291,7 +292,9 @@ pub const ConnectionPool = struct {
         return null;
     }
 
-    /// Get or create a connection to the server.
+    /// Get or create a connection to the server. The caller has the connection
+    /// to itself until release(): replies on a shared socket could otherwise be
+    /// read by the wrong caller.
     /// Returns a ConnectionHandle (value type) instead of a pointer into
     /// the ArrayList, preventing dangling-pointer bugs when concurrent
     /// operations cause the backing array to reallocate or swapRemove to
@@ -310,8 +313,8 @@ pub const ConnectionPool = struct {
             if (!conn.server.eql(server)) continue;
             if (conn.state != .closed) server_count += 1;
             if (reuse == null and
-                conn.isHealthy(self.config, now) and
-                conn.canPipeline(self.config))
+                conn.state == .idle and
+                conn.isHealthy(self.config, now))
             {
                 reuse = conn;
             }
@@ -360,8 +363,8 @@ pub const ConnectionPool = struct {
             if (!conn.server.eql(server)) continue;
             if (conn.state != .closed) recheck_count += 1;
             if (recheck_reuse == null and
-                conn.isHealthy(self.config, now) and
-                conn.canPipeline(self.config))
+                conn.state == .idle and
+                conn.isHealthy(self.config, now))
             {
                 recheck_reuse = conn;
             }
