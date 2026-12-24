@@ -219,12 +219,10 @@ pub const TsigRecord = struct {
         // Parse algorithm name
         const alg_result = try parseName_(allocator, rdata, 0);
         const algorithm_name = alg_result.name;
+        errdefer allocator.free(algorithm_name);
         offset = alg_result.offset;
 
-        if (offset + 16 > rdata.len) {
-            allocator.free(algorithm_name);
-            return error.InvalidTsigRecord;
-        }
+        if (offset + 16 > rdata.len) return error.InvalidTsigRecord;
 
         // Time signed (48 bits = 6 bytes)
         const time_high: u48 = @as(u48, std.mem.readInt(u16, rdata[offset..][0..2], .big)) << 32;
@@ -240,10 +238,7 @@ pub const TsigRecord = struct {
         const mac_size = std.mem.readInt(u16, rdata[offset..][0..2], .big);
         offset += 2;
 
-        if (offset + mac_size + 6 > rdata.len) {
-            allocator.free(algorithm_name);
-            return error.InvalidTsigRecord;
-        }
+        if (offset + mac_size + 6 > rdata.len) return error.InvalidTsigRecord;
 
         const mac = try allocator.dupe(u8, rdata[offset .. offset + mac_size]);
         errdefer allocator.free(mac);

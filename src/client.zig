@@ -235,6 +235,8 @@ pub const Client = struct {
                             .from_cache = true,
                         };
                     }
+                    // No usable cached record: fall through to a fresh query.
+                    results.deinit(self.allocator);
                 }
             }
         }

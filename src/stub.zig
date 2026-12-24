@@ -240,11 +240,12 @@ pub const StubResolver = struct {
 
                 // Check for truncation
                 if (msg.header.tc and self.config.use_tcp_on_truncation) {
+                    // The truncated response is not used any further.
+                    self.allocator.free(response);
                     const tcp_response = self.sendQueryTcp(query, server) catch |err| switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
                         else => continue,
                     };
-                    self.allocator.free(response);
 
                     // SEC-AUDIT-10: Re-validate the TCP response (TXID, QNAME, QTYPE).
                     // Although TCP is connection-oriented and less susceptible to spoofing
