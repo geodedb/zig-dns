@@ -137,6 +137,20 @@ pub fn isPoolInitialized() bool {
     return global_pool != null;
 }
 
+/// Runs every chunk once, in the pool as far as it executes them and in the
+/// calling thread otherwise. The pool may take only a part of a batch, and it
+/// drops waiting tasks when it is cancelled.
+fn runChunks(pool: *tp.ThreadPool, batch: []const tp.BatchTask, chunks: anytype) void {
+    // `pool.waitGroup()` would assert that the pool still runs.
+    var wg: tp.WaitGroup = .{};
+    // After an error the pool has taken no task: all chunks are left.
+    _ = pool.submitBatch(batch, .{ .wait_group = &wg }) catch {};
+    wg.wait();
+    for (chunks) |*chunk| {
+        if (!chunk.done) chunk.run();
+    }
+}
+
 // ============================================================================
 // Parallel Zone Record Parsing
 // ============================================================================
@@ -163,13 +177,19 @@ const ZoneParseChunk = struct {
     raw_records: []const []const u8,
     results: []ParsedRecord,
     allocator: std.mem.Allocator,
+    done: bool = false,
+
+    fn run(self: *ZoneParseChunk) void {
+        for (self.raw_records, 0..) |raw, i| {
+            self.results[i] = parseRecord(self.allocator, raw);
+        }
+        self.done = true;
+    }
 };
 
 fn zoneParseChunkFn(ctx_ptr: *anyopaque, _: *tp.TaskContext) void {
     const chunk: *ZoneParseChunk = @ptrCast(@alignCast(ctx_ptr));
-    for (chunk.raw_records, 0..) |raw, i| {
-        chunk.results[i] = parseRecord(chunk.allocator, raw);
-    }
+    chunk.run();
 }
 
 /// Parse zone transfer records in parallel.
@@ -217,15 +237,7 @@ pub fn parallelZoneRecordParse(
         offset = end;
     }
 
-    var wg = pool.waitGroup();
-    _ = pool.submitBatch(tasks[0..n], .{ .wait_group = &wg }) catch {
-        // Fallback: process sequentially
-        for (raw_records, 0..) |raw, i| {
-            results[i] = parseRecord(allocator, raw);
-        }
-        return;
-    };
-    wg.wait();
+    runChunks(pool, tasks[0..n], chunks[0..n]);
 }
 
 fn parseRecord(allocator: std.mem.Allocator, raw: []const u8) ParsedRecord {
@@ -289,13 +301,19 @@ pub const DnssecValidateContext = struct {
 const DnssecChunk = struct {
     inputs: []const DnssecValidateInput,
     results: []DnssecValidateResult,
+    done: bool = false,
+
+    fn run(self: *DnssecChunk) void {
+        for (self.inputs, 0..) |input, i| {
+            self.results[i] = validateDnssec(input);
+        }
+        self.done = true;
+    }
 };
 
 fn dnssecChunkFn(ctx_ptr: *anyopaque, _: *tp.TaskContext) void {
     const chunk: *DnssecChunk = @ptrCast(@alignCast(ctx_ptr));
-    for (chunk.inputs, 0..) |input, i| {
-        chunk.results[i] = validateDnssec(input);
-    }
+    chunk.run();
 }
 
 /// Validate multiple DNSSEC signatures in parallel.
@@ -340,15 +358,7 @@ pub fn parallelDnssecValidate(
         offset = end;
     }
 
-    var wg = pool.waitGroup();
-    _ = pool.submitBatch(tasks[0..n], .{ .wait_group = &wg }) catch {
-        // Fallback: process sequentially
-        for (inputs, 0..) |input, i| {
-            results[i] = validateDnssec(input);
-        }
-        return;
-    };
-    wg.wait();
+    runChunks(pool, tasks[0..n], chunks[0..n]);
 }
 
 fn validateDnssec(input: DnssecValidateInput) DnssecValidateResult {
@@ -442,13 +452,19 @@ const BatchQueryChunk = struct {
     results: []QueryResult,
     server: []const u8,
     timeout_ms: u32,
+    done: bool = false,
+
+    fn run(self: *BatchQueryChunk) void {
+        for (self.queries, 0..) |query, i| {
+            self.results[i] = executeQuery(query, self.server, self.timeout_ms);
+        }
+        self.done = true;
+    }
 };
 
 fn batchQueryChunkFn(ctx_ptr: *anyopaque, _: *tp.TaskContext) void {
     const chunk: *BatchQueryChunk = @ptrCast(@alignCast(ctx_ptr));
-    for (chunk.queries, 0..) |query, i| {
-        chunk.results[i] = executeQuery(query, chunk.server, chunk.timeout_ms);
-    }
+    chunk.run();
 }
 
 /// Execute multiple DNS queries in parallel.
@@ -499,15 +515,7 @@ pub fn parallelBatchQuery(
         offset = end;
     }
 
-    var wg = pool.waitGroup();
-    _ = pool.submitBatch(tasks[0..n], .{ .wait_group = &wg }) catch {
-        // Fallback: process sequentially
-        for (queries, 0..) |query, i| {
-            results[i] = executeQuery(query, server, timeout_ms);
-        }
-        return;
-    };
-    wg.wait();
+    runChunks(pool, tasks[0..n], chunks[0..n]);
 }
 
 fn executeQuery(query: QuerySpec, server: []const u8, timeout_ms: u32) QueryResult {
@@ -574,13 +582,19 @@ const CachePrefetchChunk = struct {
     entries: []const PrefetchEntry,
     results: []PrefetchResult,
     server: []const u8,
+    done: bool = false,
+
+    fn run(self: *CachePrefetchChunk) void {
+        for (self.entries, 0..) |entry, i| {
+            self.results[i] = prefetchEntry(entry, self.server);
+        }
+        self.done = true;
+    }
 };
 
 fn cachePrefetchChunkFn(ctx_ptr: *anyopaque, _: *tp.TaskContext) void {
     const chunk: *CachePrefetchChunk = @ptrCast(@alignCast(ctx_ptr));
-    for (chunk.entries, 0..) |entry, i| {
-        chunk.results[i] = prefetchEntry(entry, chunk.server);
-    }
+    chunk.run();
 }
 
 /// Prefetch multiple expiring cache entries in parallel.
@@ -628,15 +642,7 @@ pub fn parallelCachePrefetch(
         offset = end;
     }
 
-    var wg = pool.waitGroup();
-    _ = pool.submitBatch(tasks[0..n], .{ .wait_group = &wg }) catch {
-        // Fallback: process sequentially
-        for (entries, 0..) |entry, i| {
-            results[i] = prefetchEntry(entry, server);
-        }
-        return;
-    };
-    wg.wait();
+    runChunks(pool, tasks[0..n], chunks[0..n]);
 }
 
 fn prefetchEntry(entry: PrefetchEntry, server: []const u8) PrefetchResult {
@@ -1006,4 +1012,127 @@ test "pool lifecycle - init and deinit" {
     _ = getPool();
     try std.testing.expect(isPoolInitialized());
     deinitPool();
+}
+
+// Every item is processed exactly once, whatever the pool does with a batch.
+
+const max_items = 1025;
+const item_counts = [_]usize{ 1, 63, 64, 65, 127, 129, 1000, max_items };
+/// `marks[0..i]` stands for item `i` where an item can only carry a string.
+const marks: [max_items]u8 = @splat('x');
+
+/// Keeps the only worker of a test pool busy until the batch under test was
+/// submitted or, with `cancelled`, until it was cancelled.
+const Gate = struct {
+    pool: *tp.ThreadPool,
+    cancelled: bool,
+    entered: std.atomic.Value(bool) = .init(false),
+
+    fn hold(ctx_ptr: *anyopaque, _: *tp.TaskContext) void {
+        const self: *Gate = @ptrCast(@alignCast(ctx_ptr));
+        self.entered.store(true, .release);
+        while (true) {
+            const stats = self.pool.statsSnapshot();
+            if (if (self.cancelled) stats.cancelled > 0 else stats.submitted > 1) return;
+            std.Thread.yield() catch {};
+        }
+    }
+
+    fn cancel(self: *Gate) void {
+        while (self.pool.statsSnapshot().submitted < 2) std.Thread.yield() catch {};
+        self.pool.shutdown(.cancel_pending, null) catch {};
+    }
+};
+
+/// Runs `check` with every item count, then with a pool that takes only one
+/// task of the batch, one that cancels the batch and one that is shut down.
+fn checkEveryItem(check: *const fn (len: usize) anyerror!void) !void {
+    if (comptime !thread_pool_enabled) return error.SkipZigTest;
+    defer deinitPool();
+    for (item_counts) |len| {
+        errdefer std.debug.print("item count {d}\n", .{len});
+        try check(len);
+    }
+    for ([_]bool{ false, true }) |cancelled| {
+        errdefer std.debug.print("batch cancelled: {}\n", .{cancelled});
+        deinitPool();
+        global_pool = try tp.ThreadPool.init(std.heap.page_allocator, .{
+            .min_threads = 1,
+            .max_threads = 1,
+            .queue_capacity = if (cancelled) 128 else 2,
+        });
+        const pool = getPool();
+        var gate: Gate = .{ .pool = pool, .cancelled = cancelled };
+        _ = try pool.submit(Gate.hold, &gate, .{});
+        while (!gate.entered.load(.acquire)) std.Thread.yield() catch {};
+        const canceller = if (cancelled) try std.Thread.spawn(.{}, Gate.cancel, .{&gate}) else null;
+        defer if (canceller) |t| t.join();
+        try check(1000);
+    }
+    errdefer std.debug.print("pool shut down\n", .{});
+    try check(1000);
+}
+
+fn checkZoneRecordParse(len: usize) !void {
+    // Root name, type A, class IN, a TTL that names the record, no RDATA.
+    var wire: [max_items][11]u8 = undefined;
+    var inputs: [max_items][]const u8 = undefined;
+    var results: [max_items]ParsedRecord = @splat(.{ .name = "", .rtype = 0, .rclass = 0, .ttl = max_items, .rdata = "", .valid = false });
+    for (&inputs, &wire, 0..) |*input, *raw, i| {
+        raw.* = .{ 0, 0, 1, 0, 1, 0, 0, @intCast(i >> 8), @truncate(i), 0, 0 };
+        input.* = raw;
+    }
+    parallelZoneRecordParse(std.testing.allocator, inputs[0..len], results[0..len]);
+    for (results[0..len], 0..) |result, i| {
+        try std.testing.expect(result.valid);
+        try std.testing.expectEqual(i, result.ttl);
+    }
+}
+
+test "parallelZoneRecordParse parses every record once" {
+    try checkEveryItem(checkZoneRecordParse);
+}
+
+fn checkDnssecValidate(len: usize) !void {
+    var inputs: [max_items]DnssecValidateInput = undefined;
+    var results: [max_items]DnssecValidateResult = undefined;
+    for (&inputs, 0..) |*input, i| input.* = .{ .rrsig = "", .rrset = &.{}, .dnskey = marks[0..i] };
+    @memset(&results, .{ .valid = true, .error_code = null });
+    parallelDnssecValidate(inputs[0..len], results[0..len]);
+    for (results[0..len]) |result| try std.testing.expectEqual(1, result.error_code);
+}
+
+test "parallelDnssecValidate checks every input once" {
+    try checkEveryItem(checkDnssecValidate);
+}
+
+fn checkBatchQuery(len: usize) !void {
+    var inputs: [max_items]QuerySpec = undefined;
+    var results: [max_items]QueryResult = undefined;
+    for (&inputs, 0..) |*input, i| input.* = .{ .domain = "example.com", .qtype = @intCast(i + 1), .qclass = 1 };
+    @memset(&results, .{ .success = false, .response = null, .error_code = null });
+    parallelBatchQuery(inputs[0..len], results[0..len], "", 0);
+    defer for (results[0..len]) |result| if (result.response) |response| task_allocator.free(response);
+    for (results[0..len], 0..) |result, i| {
+        // The type follows the header and the 13 bytes of the name.
+        const response = result.response orelse return error.NoResult;
+        try std.testing.expectEqual(i + 1, std.mem.readInt(u16, response[25..27], .big));
+    }
+}
+
+test "parallelBatchQuery builds every query once" {
+    try checkEveryItem(checkBatchQuery);
+}
+
+fn checkCachePrefetch(len: usize) !void {
+    var inputs: [max_items]PrefetchEntry = undefined;
+    var results: [max_items]PrefetchResult = undefined;
+    @memset(&inputs, .{ .domain = "example.com", .qtype = 1, .expires_at = 0 });
+    @memset(&results, .{ .refreshed = false, .new_ttl = max_items });
+    parallelCachePrefetch(inputs[0..len], results[0..len], "");
+    for (results[0..len]) |result| try std.testing.expect(result.refreshed);
+}
+
+test "parallelCachePrefetch checks every entry once" {
+    try checkEveryItem(checkCachePrefetch);
 }
