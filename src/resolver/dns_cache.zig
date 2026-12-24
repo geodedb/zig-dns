@@ -1013,3 +1013,35 @@ test "PackedRdataIterator empty and single" {
     try std.testing.expectEqualSlices(u8, &[_]u8{ 0xAA, 0xBB }, seg);
     try std.testing.expect(single_iter.next() == null);
 }
+
+test "SONNY-8428: address records of the wrong length are not cached" {
+    var mock_clock = clock_mod.MockClock.init();
+    var cache = DnsCache.init(std.testing.allocator, .{}, mock_clock.clock());
+    defer cache.deinit();
+
+    const bytes = [_]u8{1} ** 17;
+    for ([_]Type{ .a, .aaaa }, [_]usize{ 4, 16 }) |qtype, valid_len| {
+        for ([_]usize{ 0, 3, 4, 5, 15, 16, 17 }) |len| {
+            if (len == valid_len) continue;
+            try cache.putRecord("example.com", qtype, .in, bytes[0..len], 300);
+            try std.testing.expect(cache.get("example.com", qtype, .in) == null);
+            try cache.putPositive("example.com", qtype, .in, bytes[0..len], 300);
+            try std.testing.expect(cache.get("example.com", qtype, .in) == null);
+        }
+        try cache.putRecord("example.com", qtype, .in, bytes[0..valid_len], 300);
+        try std.testing.expect(cache.get("example.com", qtype, .in) != null);
+    }
+}
+
+test "SONNY-8428: putRecord keeps one copy of an identical record" {
+    var mock_clock = clock_mod.MockClock.init();
+    var cache = DnsCache.init(std.testing.allocator, .{}, mock_clock.clock());
+    defer cache.deinit();
+
+    for (0..3) |_| {
+        try cache.putRecord("example.com", .a, .in, &[_]u8{ 1, 2, 3, 4 }, 300);
+        try cache.putRecord("example.com", .a, .in, &[_]u8{ 5, 6, 7, 8 }, 300);
+    }
+    const entry = cache.get("example.com", .a, .in).?;
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 4, 1, 2, 3, 4, 0, 4, 5, 6, 7, 8 }, entry.rdata);
+}

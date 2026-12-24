@@ -1255,3 +1255,72 @@ test "SONNY-8428: responses of the maximum message size are counted correctly" {
         try std.testing.expectEqual(@as(u64, reply.len), ctx.pool.connections.items[0].stats.bytes_received);
     }
 }
+
+test "SONNY-8428: a connection in use is not handed to a second caller" {
+    var ctx: TestPooledTransport = undefined;
+    // The only reply on the connection answers the first caller's query.
+    try ctx.init("\x00\x04\x00\x01\x80\x00");
+    defer ctx.deinit();
+    // At the limit the pool cannot open a second connection.
+    ctx.pool.config.max_connections_per_server = 1;
+
+    const first = try ctx.pool.acquire(ServerKey.init("127.0.0.1", 53, .tcp), 1000);
+    var second = try ctx.transport(std.testing.allocator);
+    if (second.query("\x00\x02\x01\x00", 1000)) |response| {
+        defer std.testing.allocator.free(response);
+        // Fails here when the second caller was given the first one's reply.
+        try std.testing.expectEqualSlices(u8, "\x00\x02", response[0..2]);
+        return error.TestUnexpectedResult;
+    } else |err| {
+        try std.testing.expectEqual(error.PoolExhausted, err);
+    }
+
+    // The first caller still gets its own reply, and the connection is
+    // available again after its release.
+    var reply: [6]u8 = undefined;
+    try io.readExactWithTimeout(first.fd, &reply, 1000);
+    try std.testing.expectEqualSlices(u8, "\x00\x01", reply[2..4]);
+    ctx.pool.release(first, true, 0, 0);
+    const again = try ctx.pool.acquire(ServerKey.init("127.0.0.1", 53, .tcp), 1000);
+    try std.testing.expectEqual(first.generation, again.generation);
+    ctx.pool.release(again, true, 0, 0);
+}
+
+test "SONNY-8428: query rejects a response with a different ID" {
+    // Different ID, and a message too short to carry an ID.
+    for ([_][]const u8{ "\x00\x04\x00\x09\x80\x00", "\x00\x01\x00" }) |reply| {
+        var ctx: TestPooledTransport = undefined;
+        try ctx.init(reply);
+        defer ctx.deinit();
+        var transport = try ctx.transport(std.testing.allocator);
+        if (transport.query("\x00\x01\x01\x00", 1000)) |response| {
+            std.testing.allocator.free(response);
+            return error.TestUnexpectedResult;
+        } else |err| {
+            try std.testing.expectEqual(error.ResponseIdMismatch, err);
+        }
+        try std.testing.expectEqual(ConnectionState.closed, ctx.pool.connections.items[0].state);
+    }
+}
+
+test "SONNY-8428: PipelinedBatch matches responses to queries by ID" {
+    const fds = try testSocketPair();
+    defer net.close(fds[0]);
+    defer net.close(fds[1]);
+    var batch = PipelinedBatch.init(std.testing.allocator);
+    defer batch.deinit();
+    for ([_]u8{ 1, 2, 3 }) |id| try batch.addQuery(id, &[_]u8{ 0, id, 1, 0 });
+
+    // Answers for 2 and 1, then one that belongs to no query.
+    try io.writeAllWithTimeout(fds[1], "\x00\x04\x00\x02\x80\x00" ++ "\x00\x04\x00\x01\x80\x00" ++ "\x00\x04\x00\x09\x80\x00", 1000);
+    try batch.execute(fds[0], 1000);
+
+    for ([_]u16{ 1, 2 }) |id| {
+        const response = batch.getResponse(id).?;
+        defer std.testing.allocator.free(response);
+        try std.testing.expectEqual(id, std.mem.readInt(u16, response[0..2], .big));
+    }
+    try std.testing.expect(batch.getResponse(3) == null);
+    try std.testing.expect(batch.queries.items[2].completed);
+    try std.testing.expectEqual(@as(?anyerror, error.ResponseIdMismatch), batch.queries.items[2].err);
+}

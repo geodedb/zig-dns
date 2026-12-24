@@ -2568,3 +2568,51 @@ test "SONNY-8428: resolve cleans up on every allocation failure" {
         if (!failing.has_induced_failure) break;
     }
 }
+
+/// Number of queries answered by the counting responders below.
+var test_query_count: usize = 0;
+
+/// Test responder: NS queries for "test" get a referral to 16 servers without
+/// glue under "y". Queries under "y" get SERVFAIL.
+fn respondGlueless(query: []const u8, allocator: std.mem.Allocator) error{OutOfMemory}![]u8 {
+    test_query_count += 1;
+    if (std.ascii.toLower(query[query.len - 6]) == 'y') {
+        const resp = try allocator.dupe(u8, query);
+        resp[2] = 0x84; // QR=1, AA=1
+        resp[3] = 0x02; // SERVFAIL
+        return resp;
+    }
+    const servers = "\xc0\x0c\x00\x02\x00\x01\x00\x00\x00\x3c\x00\x05\x01n\x01y\x00" ** 16;
+    const resp = try std.mem.concat(allocator, u8, &.{ query, servers });
+    resp[2] = 0x84; // QR=1, AA=1
+    resp[9] = 16; // NSCOUNT
+    return resp;
+}
+
+/// Like respondGlueless, but queries under "y" get a reply that is ignored
+/// because its ID is wrong.
+fn respondGluelessWrongId(query: []const u8, allocator: std.mem.Allocator) error{OutOfMemory}![]u8 {
+    const resp = try respondGlueless(query, allocator);
+    if (std.ascii.toLower(query[query.len - 6]) == 'y') resp[0] ^= 0xff;
+    return resp;
+}
+
+test "SONNY-8428: failed name server lookups count against max_queries" {
+    defer test_responder = null;
+    for ([_]*const fn ([]const u8, std.mem.Allocator) error{OutOfMemory}![]u8{
+        respondGlueless,
+        respondGluelessWrongId,
+    }) |responder| {
+        test_responder = responder;
+        test_query_count = 0;
+        var resolver = try RecursiveResolver.init(std.testing.allocator, .{ .max_queries = 8 });
+        defer resolver.deinit();
+
+        if (resolver.resolve("a.test", .a)) |result| {
+            std.testing.allocator.free(result.answer.?);
+            return error.TestUnexpectedResult;
+        } else |_| {}
+        try std.testing.expect(test_query_count > 1);
+        try std.testing.expect(test_query_count <= 8);
+    }
+}
