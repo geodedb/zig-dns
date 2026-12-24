@@ -1546,3 +1546,26 @@ test "TSIG sign->verify round trips through the seam (HMAC-SHA256)" {
     const result = try verifier.verify(signed);
     try std.testing.expect(result.valid);
 }
+
+/// Test helper: TSIG RDATA with a non-empty algorithm name, a 4-byte MAC and
+/// `other_len` declared for the 6 bytes of other data that are present.
+fn buildTestTsigRdata(buf: *[64]u8, other_len: u16) []const u8 {
+    const prefix = "\x0bhmac-sha256\x00" ++ // algorithm name
+        "\x00\x00\x00\x00\x00\x01" ++ // time signed
+        "\x01\x2c" ++ // fudge
+        "\x00\x04\xaa\xbb\xcc\xdd" ++ // MAC size, MAC
+        "\x12\x34" ++ // original ID
+        "\x00\x12"; // error (BADTIME)
+    @memcpy(buf[0..prefix.len], prefix);
+    std.mem.writeInt(u16, buf[prefix.len..][0..2], other_len, .big);
+    @memset(buf[prefix.len + 2 ..][0..6], 0x01);
+    return buf[0 .. prefix.len + 8];
+}
+
+test "SONNY-8428: TsigRecord.parse frees the algorithm name on invalid other_len" {
+    var buf: [64]u8 = undefined;
+    try std.testing.expectError(
+        error.InvalidTsigRecord,
+        TsigRecord.parse(std.testing.allocator, buildTestTsigRdata(&buf, 7)),
+    );
+}

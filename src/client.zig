@@ -1088,3 +1088,29 @@ test "GAP-0844: initWithConfig does not leak when allocation fails mid-init" {
         client.deinit();
     }
 }
+
+test "SONNY-8428: cached A record of the wrong length does not leak on lookup" {
+    const allocator = std.testing.allocator;
+    var client = try Client.initWithConfig(allocator, .{
+        .servers = &[_][]const u8{"192.0.2.1"},
+        .cache_size = 16,
+    });
+    defer client.deinit();
+
+    const Mock = struct {
+        fn respond(_: ?*anyopaque, query: []const u8, _: stub_mod.ServerAddress, alloc: std.mem.Allocator) anyerror![]u8 {
+            // One A answer with three bytes of RDATA instead of four.
+            const answer = "\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x03\x01\x02\x03";
+            const resp = try std.mem.concat(alloc, u8, &.{ query, answer });
+            resp[2] = 0x81; // QR=1, RD=1
+            resp[3] = 0x80; // RA=1
+            resp[7] = 1; // ANCOUNT
+            return resp;
+        }
+    };
+    client.stub.?.setMockResponder(Mock.respond, null);
+
+    // The first lookup fills the cache, the second one reads it.
+    try std.testing.expectError(error.InvalidRdataLength, client.resolve("example.com", .a));
+    try std.testing.expectError(error.InvalidRdataLength, client.resolve("example.com", .a));
+}

@@ -582,3 +582,24 @@ test "SEC-AUDIT-02: UDP discard limit prevents CPU pinning" {
     try std.testing.expect(max_spurious_discards > 0);
     try std.testing.expect(max_spurious_discards <= 10000);
 }
+
+test "SONNY-8428: truncated response is freed when the TCP retry fails" {
+    const allocator = std.testing.allocator;
+    // UDP is mocked. The zeroed address has no usable family, so the TCP
+    // retry fails while opening its socket and nothing leaves the process.
+    const servers = [_]ServerAddress{.{ .address = std.mem.zeroes(net.Address) }};
+    var resolver = try StubResolver.init(allocator, .{ .servers = &servers });
+    defer resolver.deinit();
+
+    const Mock = struct {
+        fn respond(_: ?*anyopaque, query: []const u8, _: ServerAddress, alloc: std.mem.Allocator) anyerror![]u8 {
+            const resp = try alloc.dupe(u8, query);
+            resp[2] = 0x83; // QR=1, TC=1, RD=1
+            resp[3] = 0x80; // RA=1
+            return resp;
+        }
+    };
+    resolver.setMockResponder(Mock.respond, null);
+
+    try std.testing.expectError(error.NoResponse, resolver.resolve("example.com", .a));
+}
