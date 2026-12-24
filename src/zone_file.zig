@@ -588,10 +588,11 @@ pub const ZoneParser = struct {
                     strings.deinit(self.allocator);
                 }
 
-                while (tokens.nextQuoted()) |s| {
+                while (tokens.next()) |s| {
                     try strings.ensureUnusedCapacity(self.allocator, 1);
                     strings.appendAssumeCapacity(try self.allocator.dupe(u8, s));
                 }
+                if (tokens.unterminated_quote) return error.InvalidRData;
 
                 return .{ .txt = try strings.toOwnedSlice(self.allocator) };
             },
@@ -611,7 +612,7 @@ pub const ZoneParser = struct {
             .caa => {
                 const flags_str = tokens.next() orelse return error.InvalidRData;
                 const tag = tokens.next() orelse return error.InvalidRData;
-                const value = tokens.nextQuoted() orelse return error.InvalidRData;
+                const value = tokens.next() orelse return error.InvalidRData;
 
                 const flags = std.fmt.parseInt(u8, flags_str, 10) catch return error.InvalidRData;
                 const tag_copy = try self.allocator.dupe(u8, tag);
@@ -712,30 +713,6 @@ const Tokenizer = struct {
 
         if (start == self.pos) return null;
         return self.data[start..self.pos];
-    }
-
-    pub fn nextQuoted(self: *Tokenizer) ?[]const u8 {
-        // Skip whitespace
-        while (self.pos < self.data.len and (self.data[self.pos] == ' ' or self.data[self.pos] == '\t')) {
-            self.pos += 1;
-        }
-
-        if (self.pos >= self.data.len) return null;
-
-        // Quoted string
-        if (self.data[self.pos] == '"') {
-            self.pos += 1;
-            const start = self.pos;
-            while (self.pos < self.data.len and self.data[self.pos] != '"') {
-                self.pos += 1;
-            }
-            const end = self.pos;
-            if (self.pos < self.data.len) self.pos += 1;
-            return self.data[start..end];
-        }
-
-        // Unquoted string
-        return self.next();
     }
 };
 
