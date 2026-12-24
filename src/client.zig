@@ -261,6 +261,12 @@ pub const Client = struct {
         // The common case (A/AAAA with no aliases) avoids the full buildCnameChain cost.
         const has_cnames = hasCnameRecords(response);
         var cname_chain: std.ArrayList([]const u8) = .empty;
+        defer {
+            for (cname_chain.items) |name_item| {
+                self.allocator.free(name_item);
+            }
+            cname_chain.deinit(self.allocator);
+        }
         if (has_cnames) {
             cname_chain = try buildCnameChain(self.allocator, response, response.data, hostname);
         } else {
@@ -268,12 +274,6 @@ pub const Client = struct {
             try cname_chain.ensureTotalCapacity(self.allocator, 1);
             const qname_copy = try self.allocator.dupe(u8, trimTrailingDot(hostname));
             cname_chain.appendAssumeCapacity(qname_copy);
-        }
-        defer {
-            for (cname_chain.items) |name_item| {
-                self.allocator.free(name_item);
-            }
-            cname_chain.deinit(self.allocator);
         }
 
         // Pre-allocate for typical small result sets (PF-NEW-24).
@@ -312,12 +312,14 @@ pub const Client = struct {
                     // Use stack buffer to avoid allocPrint overhead (PF-NEW-05)
                     var a_buf: [15]u8 = undefined;
                     const formatted = try rr.formatABuf(&a_buf);
-                    try results.append(self.allocator, try self.allocator.dupe(u8, formatted));
+                    try results.ensureUnusedCapacity(self.allocator, 1);
+                    results.appendAssumeCapacity(try self.allocator.dupe(u8, formatted));
                 } else if (qtype == .aaaa) {
                     // Use stack buffer to avoid allocPrint overhead (PF-NEW-06)
                     var aaaa_buf: [39]u8 = undefined;
                     const formatted = try rr.formatAAAABuf(&aaaa_buf);
-                    try results.append(self.allocator, try self.allocator.dupe(u8, formatted));
+                    try results.ensureUnusedCapacity(self.allocator, 1);
+                    results.appendAssumeCapacity(try self.allocator.dupe(u8, formatted));
                 }
             }
         }
@@ -564,8 +566,9 @@ fn buildCnameChain(
     }
 
     // Build the chain by walking the pre-built mappings
+    try chain.ensureUnusedCapacity(allocator, 1);
     const qname_copy = try allocator.dupe(u8, trimTrailingDot(qname));
-    try chain.append(allocator, qname_copy);
+    chain.appendAssumeCapacity(qname_copy);
 
     var current: []const u8 = qname_copy;
     var depth: u8 = 0;
@@ -579,8 +582,9 @@ fn buildCnameChain(
                 return chain;
             }
 
+            try chain.ensureUnusedCapacity(allocator, 1);
             const target_copy = try allocator.dupe(u8, m.target);
-            try chain.append(allocator, target_copy);
+            chain.appendAssumeCapacity(target_copy);
             current = target_copy;
             found = true;
             break;

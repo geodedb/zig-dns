@@ -402,10 +402,11 @@ pub const ZoneParser = struct {
 
         if (std.ascii.eqlIgnoreCase(directive, "$ORIGIN")) {
             const origin = tokens.next() orelse return error.InvalidDirective;
+            const new_origin = try self.allocator.dupe(u8, origin);
             if (self.origin.len > 0) {
                 self.allocator.free(self.origin);
             }
-            self.origin = try self.allocator.dupe(u8, origin);
+            self.origin = new_origin;
         } else if (std.ascii.eqlIgnoreCase(directive, "$TTL")) {
             const ttl_str = tokens.next() orelse return error.InvalidDirective;
             self.default_ttl = try parseTTL(ttl_str);
@@ -483,22 +484,27 @@ pub const ZoneParser = struct {
         const rdata = try self.parseRData(record_type, &tokens);
 
         // Create record
-        const rr = ResourceRecord{
-            .name = try self.allocator.dupe(u8, name),
+        var rr = ResourceRecord{
+            .name = "",
             .rtype = record_type,
             .class = class,
             .ttl = ttl orelse self.default_ttl,
             .rdata = rdata,
         };
 
-        try zone.records.append(zone.allocator, rr);
+        {
+            errdefer rr.deinit(self.allocator);
+            rr.name = try self.allocator.dupe(u8, name);
+            try zone.records.append(zone.allocator, rr);
+        }
 
         // Remember last name
         if (name.len > 0 and !std.mem.eql(u8, name, self.last_name)) {
-            if (self.last_name.len > 0 and !std.mem.eql(u8, self.last_name, self.origin)) {
+            const new_last_name = try self.allocator.dupe(u8, name);
+            if (self.last_name.len > 0) {
                 self.allocator.free(self.last_name);
             }
-            self.last_name = try self.allocator.dupe(u8, name);
+            self.last_name = new_last_name;
         }
     }
 
@@ -557,9 +563,14 @@ pub const ZoneParser = struct {
                 const expire_str = tokens.next() orelse return error.InvalidRData;
                 const minimum_str = tokens.next() orelse return error.InvalidRData;
 
+                const mname_abs = try self.makeAbsolute(mname);
+                errdefer self.allocator.free(mname_abs);
+                const rname_abs = try self.makeAbsolute(rname);
+                errdefer self.allocator.free(rname_abs);
+
                 return .{ .soa = .{
-                    .mname = try self.makeAbsolute(mname),
-                    .rname = try self.makeAbsolute(rname),
+                    .mname = mname_abs,
+                    .rname = rname_abs,
                     .serial = std.fmt.parseInt(u32, serial_str, 10) catch return error.InvalidRData,
                     .refresh = try parseTTL(refresh_str),
                     .retry = try parseTTL(retry_str),
@@ -575,7 +586,8 @@ pub const ZoneParser = struct {
                 }
 
                 while (tokens.nextQuoted()) |s| {
-                    try strings.append(self.allocator, try self.allocator.dupe(u8, s));
+                    try strings.ensureUnusedCapacity(self.allocator, 1);
+                    strings.appendAssumeCapacity(try self.allocator.dupe(u8, s));
                 }
 
                 return .{ .txt = try strings.toOwnedSlice(self.allocator) };
@@ -598,9 +610,13 @@ pub const ZoneParser = struct {
                 const tag = tokens.next() orelse return error.InvalidRData;
                 const value = tokens.nextQuoted() orelse return error.InvalidRData;
 
+                const flags = std.fmt.parseInt(u8, flags_str, 10) catch return error.InvalidRData;
+                const tag_copy = try self.allocator.dupe(u8, tag);
+                errdefer self.allocator.free(tag_copy);
+
                 return .{ .caa = .{
-                    .flags = std.fmt.parseInt(u8, flags_str, 10) catch return error.InvalidRData,
-                    .tag = try self.allocator.dupe(u8, tag),
+                    .flags = flags,
+                    .tag = tag_copy,
                     .value = try self.allocator.dupe(u8, value),
                 } };
             },

@@ -375,7 +375,8 @@ pub const RecursiveResolver = struct {
                                 var cname_buf: [256]u8 = undefined;
                                 const target_str = try cname_target.toStringBuf(&cname_buf, response);
 
-                                try state.cname_chain.append(self.allocator, try self.allocator.dupe(u8, target_str));
+                                try state.cname_chain.ensureUnusedCapacity(self.allocator, 1);
+                                state.cname_chain.appendAssumeCapacity(try self.allocator.dupe(u8, target_str));
 
                                 if (state.cname_chain.items.len > max_cname_chain_length) {
                                     return error.CnameLoopDetected;
@@ -631,10 +632,11 @@ pub const RecursiveResolver = struct {
         // iterations for 0x20 verification, so it cannot borrow the stack
         // buffer above.
         if (self.config.case_randomization) {
+            const new_query_name = try self.allocator.dupe(u8, query_name);
             if (state.last_query_name) |old| {
                 self.allocator.free(old);
             }
-            state.last_query_name = try self.allocator.dupe(u8, query_name);
+            state.last_query_name = new_query_name;
         }
 
         // Build query on the stack (max 282 bytes, no heap allocation).
@@ -790,7 +792,8 @@ pub const RecursiveResolver = struct {
                 // internal ArrayList to avoid an intermediate heap allocation.
                 var ns_buf: [name_mod.max_name_length]u8 = undefined;
                 const ns_str = try ns_name.toStringBuf(&ns_buf, response);
-                try ns_names.append(self.allocator, try self.allocator.dupe(u8, ns_str));
+                try ns_names.ensureUnusedCapacity(self.allocator, 1);
+                ns_names.appendAssumeCapacity(try self.allocator.dupe(u8, ns_str));
             }
         }
 
