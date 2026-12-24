@@ -414,6 +414,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/resolver/zone_transfer.zig"),
         .target = target,
         .imports = &.{
+            .{ .name = "message", .module = message_mod },
             .{ .name = "net_compat", .module = net_compat_mod },
             .{ .name = "transport_io", .module = transport_io_mod },
         },
@@ -1351,6 +1352,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .imports = &.{
+                .{ .name = "message", .module = message_mod },
                 .{ .name = "net_compat", .module = net_compat_mod },
                 .{ .name = "transport_io", .module = transport_io_mod },
                 .{ .name = "clock", .module = clock_mod },

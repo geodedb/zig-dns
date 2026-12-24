@@ -23,6 +23,7 @@ const io = @import("transport_io");
 const clock = @import("clock");
 const random = @import("random");
 const tsig = @import("tsig");
+const message_mod = @import("message");
 
 // GAP-0877: `std.time.milliTimestamp` does not exist in Zig 0.16.0; the
 // previous direct calls only compiled because the transfer paths were not
@@ -250,6 +251,19 @@ fn transferDeadlineExceeded(start_ms: i64, now_ms: i64, timeout_ms: u32) bool {
     return now_ms - start_ms > @as(i64, timeout_ms);
 }
 
+/// Whether `response` continues a transfer without repeating the question.
+fn isContinuation(response: []const u8, query: []const u8) bool {
+    const r = message_mod.Header.parse(response) catch return false;
+    const q = message_mod.Header.parse(query) catch return false;
+    return r.qr and r.id == q.id and r.opcode == q.opcode and r.qdcount == 0;
+}
+
+/// Whether `record` is the SOA of `zone_name`, with or without a trailing dot.
+fn isZoneSoa(record: ZoneRecord, zone_name: []const u8) bool {
+    return record.rtype == soa_rtype and
+        std.ascii.eqlIgnoreCase(record.name, std.mem.trimEnd(u8, zone_name, "."));
+}
+
 /// RFC 1982 serial-number comparison: returns true iff `a` is greater than `b`
 /// in 32-bit serial arithmetic. Used to reject IXFR serial downgrades (SEC-SR-7).
 fn serialGreater(a: u32, b: u32) bool {
@@ -321,7 +335,7 @@ pub const ZoneTransferClient = struct {
 
         // Receive, verify and parse responses
         var source = TcpMessageSource{ .client = self, .sock = sock };
-        return self.runAxfrTransfer(zone_name, &source, query.macSlice(), start_time);
+        return self.runAxfrTransfer(zone_name, &source, query.message, query.macSlice(), start_time);
     }
 
     /// Adapts the TCP socket to the generic message source used by
@@ -350,6 +364,7 @@ pub const ZoneTransferClient = struct {
         self: *Self,
         zone_name: []const u8,
         source: anytype,
+        query: []const u8,
         request_mac: ?[]const u8,
         start_time: i64,
     ) !TransferResult {
@@ -427,6 +442,11 @@ pub const ZoneTransferClient = struct {
                 @memcpy(prior_mac[0..vr.mac_len], vr.macSlice());
                 prior_mac_len = vr.mac_len;
             }
+
+            // RFC 5936 Section 2.2.1: every message has the ID of the query, the
+            // first one also its question. Later ones may leave the question out.
+            if (!message_mod.isReplyTo(response, query) and
+                (first_message or !isContinuation(response, query))) return error.ResponseMismatch;
             first_message = false;
 
             // Parse response and extract records.
@@ -442,6 +462,8 @@ pub const ZoneTransferClient = struct {
             }
 
             for (records) |record| {
+                if (!first_soa_seen and !isZoneSoa(record, zone_name)) return error.InvalidResponse;
+
                 // Check for SOA records (transfer boundaries)
                 if (record.rtype == soa_rtype) {
                     if (!first_soa_seen) {
@@ -551,6 +573,8 @@ pub const ZoneTransferClient = struct {
             if (!vr.valid) return error.TsigVerificationFailed;
         }
 
+        if (!message_mod.isReplyTo(response, query.message)) return error.ResponseMismatch;
+
         // Parse IXFR response
         // Server may respond with:
         // 1. Full AXFR if IXFR not supported or serial gap too large
@@ -567,6 +591,9 @@ pub const ZoneTransferClient = struct {
             }
             self.allocator.free(records);
         }
+
+        // Every form of the response starts with the SOA of the zone.
+        if (records.len == 0 or !isZoneSoa(records[0], zone_name)) return error.InvalidResponse;
 
         // Check if server returned AXFR instead of IXFR
         if (self.isAxfrResponse(records)) {
@@ -1402,17 +1429,18 @@ fn appendTestRecord(
     try buf.appendSlice(allocator, rdata);
 }
 
+/// AXFR query for example.com with ID 0x1234.
+const test_axfr_query = "\x12\x34\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\xfc\x00\x01";
+
 /// Build an unsigned AXFR response message containing the given records
 /// in the answer section.
 fn buildTestAxfrMessage(allocator: std.mem.Allocator, kinds: []const TestRecordKind) ![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);
 
-    try buf.appendSlice(allocator, &[_]u8{ 0x12, 0x34, 0x84, 0x00 }); // ID + response flags
-    try buf.appendSlice(allocator, &std.mem.toBytes(std.mem.nativeToBig(u16, 0))); // QDCOUNT
-    try buf.appendSlice(allocator, &std.mem.toBytes(std.mem.nativeToBig(u16, @as(u16, @intCast(kinds.len))))); // ANCOUNT
-    try buf.appendSlice(allocator, &std.mem.toBytes(std.mem.nativeToBig(u16, 0))); // NSCOUNT
-    try buf.appendSlice(allocator, &std.mem.toBytes(std.mem.nativeToBig(u16, 0))); // ARCOUNT
+    try buf.appendSlice(allocator, test_axfr_query);
+    buf.items[2] = 0x84; // QR, AA
+    buf.items[7] = @intCast(kinds.len); // ANCOUNT
 
     const soa = testSoaRdata(2026061201);
     for (kinds) |kind| {
@@ -1478,7 +1506,7 @@ test "GAP-0868: response without TSIG rejected when key configured" {
 
     var source = MockMessageSource{ .allocator = allocator, .messages = &.{msg} };
     const request_mac = [_]u8{0xAB} ** 32;
-    const result = client.runAxfrTransfer("example.com", &source, &request_mac, timeMilli());
+    const result = client.runAxfrTransfer("example.com", &source, test_axfr_query, &request_mac, timeMilli());
     try std.testing.expectError(error.TsigVerificationFailed, result);
 }
 
@@ -1497,11 +1525,12 @@ test "GAP-0868: tampered record after valid TSIG rejected" {
     defer allocator.free(signed.message);
 
     // Flip a byte inside the first answer record's RDATA (after the
-    // 12-byte header + 13-byte owner name + 10 bytes of fixed RR fields).
-    signed.message[12 + 13 + 10 + 2] ^= 0xFF;
+    // 12-byte header + 17-byte question + 13-byte owner name + 10 bytes of
+    // fixed RR fields).
+    signed.message[12 + 17 + 13 + 10 + 2] ^= 0xFF;
 
     var source = MockMessageSource{ .allocator = allocator, .messages = &.{signed.message} };
-    const result = client.runAxfrTransfer("example.com", &source, query.macSlice(), timeMilli());
+    const result = client.runAxfrTransfer("example.com", &source, test_axfr_query, query.macSlice(), timeMilli());
     try std.testing.expectError(error.TsigVerificationFailed, result);
 }
 
@@ -1529,7 +1558,7 @@ test "GAP-0868: correctly signed multi-message AXFR verifies" {
         .allocator = allocator,
         .messages = &.{ s1.message, s2.message },
     };
-    const result = try client.runAxfrTransfer("example.com", &source, query.macSlice(), timeMilli());
+    const result = try client.runAxfrTransfer("example.com", &source, test_axfr_query, query.macSlice(), timeMilli());
     try std.testing.expect(result.success);
     try std.testing.expectEqual(@as(usize, 2), result.message_count);
     // SOA + A from message 1, A from message 2 (terminal SOA not stored).
@@ -1564,20 +1593,20 @@ test "GAP-0868: multi-message AXFR with broken MAC chain rejected" {
         .allocator = allocator,
         .messages = &.{ s1.message, s2.message },
     };
-    const result = client.runAxfrTransfer("example.com", &source, query.macSlice(), timeMilli());
+    const result = client.runAxfrTransfer("example.com", &source, test_axfr_query, query.macSlice(), timeMilli());
     try std.testing.expectError(error.TsigVerificationFailed, result);
 }
 
-/// Mock source yielding an endless stream of empty (header-only) DNS
+/// Mock source yielding an endless stream of empty (question-only) DNS
 /// messages, simulating a malicious or broken server that never sends
 /// the terminating SOA (GAP-0869).
 const EndlessEmptySource = struct {
     allocator: std.mem.Allocator,
 
     pub fn next(self: *EndlessEmptySource) ![]u8 {
-        // 12-byte header: qdcount=0, ancount=0 -- a valid empty response.
-        const msg = try self.allocator.alloc(u8, 12);
-        @memset(msg, 0);
+        // The question with ancount=0 -- a valid empty response.
+        const msg = try self.allocator.dupe(u8, test_axfr_query);
+        msg[2] = 0x84; // QR, AA
         return msg;
     }
 };
@@ -1590,7 +1619,7 @@ test "GAP-0869: endless empty messages bounded by max_messages" {
     });
 
     var source = EndlessEmptySource{ .allocator = allocator };
-    const result = client.runAxfrTransfer("example.com", &source, null, timeMilli());
+    const result = client.runAxfrTransfer("example.com", &source, test_axfr_query, null, timeMilli());
     try std.testing.expectError(error.TooManyMessages, result);
 }
 
@@ -1604,7 +1633,7 @@ test "GAP-0869: wall-clock deadline bounds the transfer loop" {
     var source = EndlessEmptySource{ .allocator = allocator };
     // Pretend the transfer started 10 seconds ago: the 1s deadline is
     // already breached, so the loop must abort instead of spinning.
-    const result = client.runAxfrTransfer("example.com", &source, null, timeMilli() - 10_000);
+    const result = client.runAxfrTransfer("example.com", &source, test_axfr_query, null, timeMilli() - 10_000);
     try std.testing.expectError(error.TransferTimeout, result);
 }
 
@@ -1621,7 +1650,7 @@ test "GAP-0868: unauthenticated transfer loop still works when auth disabled" {
     defer allocator.free(msg);
 
     var source = MockMessageSource{ .allocator = allocator, .messages = &.{msg} };
-    const result = try client.runAxfrTransfer("example.com", &source, null, timeMilli());
+    const result = try client.runAxfrTransfer("example.com", &source, test_axfr_query, null, timeMilli());
     try std.testing.expect(result.success);
     try std.testing.expectEqual(@as(usize, 2), result.record_count);
 
