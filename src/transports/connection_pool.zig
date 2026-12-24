@@ -758,6 +758,7 @@ pub const PooledTcpTransport = struct {
 
         // Allocate response array
         const responses = try self.allocator.alloc(?[]u8, queries.len);
+        @memset(responses, null);
         errdefer {
             for (responses) |r| {
                 if (r) |resp| self.allocator.free(resp);
@@ -1112,4 +1113,69 @@ test "ConnectionPool acquire releases mutex on all paths" {
 
     // Verify cleanup works (would deadlock if mutex is broken)
     pool.cleanup();
+}
+
+/// Test helper: pooled transport whose only connection is one end of a
+/// socketpair, with `replies` already waiting to be read from it.
+const TestPooledTransport = struct {
+    pool: ConnectionPool,
+    peer: std.posix.fd_t,
+
+    fn init(self: *TestPooledTransport, replies: []const u8) !void {
+        const fds = try testSocketPair();
+        self.* = .{ .pool = ConnectionPool.init(std.testing.allocator, .{}), .peer = fds[1] };
+        errdefer self.deinit();
+        var conn = PooledConnection.init(fds[0], ServerKey.init("127.0.0.1", 53, .tcp), timeMilli());
+        conn.is_connected = true;
+        self.pool.connections.append(std.testing.allocator, conn) catch |err| {
+            net.close(fds[0]);
+            return err;
+        };
+        try io.writeAllWithTimeout(self.peer, replies, 1000);
+    }
+
+    fn deinit(self: *TestPooledTransport) void {
+        self.pool.deinit();
+        net.close(self.peer);
+    }
+
+    fn transport(self: *TestPooledTransport, allocator: std.mem.Allocator) !PooledTcpTransport {
+        return PooledTcpTransport.init(allocator, &self.pool, "127.0.0.1", 53);
+    }
+};
+
+test "SONNY-8428: queryBatch releases received responses when a later one fails" {
+    var ctx: TestPooledTransport = undefined;
+    // One complete response, then an invalid length prefix.
+    try ctx.init("\x00\x04\x00\x01\x80\x00" ++ "\x00\x00");
+    defer ctx.deinit();
+    var transport = try ctx.transport(std.testing.allocator);
+
+    const queries = [_][]const u8{ "\x00\x01\x01\x00", "\x00\x02\x01\x00", "\x00\x03\x01\x00" };
+    try std.testing.expectError(error.MessageTooLarge, transport.queryBatch(&queries, 1000));
+
+    // The connection is out of step with the peer and must not be reused.
+    try std.testing.expectEqual(ConnectionState.closed, ctx.pool.connections.items[0].state);
+}
+
+test "SONNY-8428: queryBatch cleans up on every allocation failure" {
+    const queries = [_][]const u8{ "\x00\x01\x01\x00", "\x00\x02\x01\x00" };
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var ctx: TestPooledTransport = undefined;
+        try ctx.init("\x00\x04\x00\x01\x80\x00" ++ "\x00\x04\x00\x02\x80\x00");
+        defer ctx.deinit();
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+        var transport = try ctx.transport(failing.allocator());
+
+        const responses = transport.queryBatch(&queries, 1000) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expectEqual(ConnectionState.closed, ctx.pool.connections.items[0].state);
+            continue;
+        };
+        for (responses) |r| std.testing.allocator.free(r.?);
+        std.testing.allocator.free(responses);
+        try std.testing.expectEqual(ConnectionState.idle, ctx.pool.connections.items[0].state);
+        break;
+    }
 }
