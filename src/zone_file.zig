@@ -434,7 +434,10 @@ pub const ZoneParser = struct {
         var rtype: ?RecordType = null;
 
         // Determine the name
-        const first = tokens.next() orelse return;
+        const first = tokens.next() orelse {
+            if (tokens.unterminated_quote) return error.InvalidRData;
+            return;
+        };
 
         // RFC 1035 §5.1: a leading-blank line has no owner field — the owner is
         // inherited from the previous record and every token is record data.
@@ -629,6 +632,7 @@ pub const ZoneParser = struct {
                     if (raw.items.len > 0) try raw.append(self.allocator, ' ');
                     try raw.appendSlice(self.allocator, t);
                 }
+                if (tokens.unterminated_quote) return error.InvalidRData;
 
                 return .{ .raw = try raw.toOwnedSlice(self.allocator) };
             },
@@ -665,6 +669,8 @@ pub const ZoneParser = struct {
 const Tokenizer = struct {
     data: []const u8,
     pos: usize,
+    /// Set when next() returned null because of a quote without its partner.
+    unterminated_quote: bool = false,
 
     pub fn init(data: []const u8) Tokenizer {
         return .{ .data = data, .pos = 0 };
@@ -686,7 +692,11 @@ const Tokenizer = struct {
             while (self.pos < self.data.len and self.data[self.pos] != '"') {
                 self.pos += 1;
             }
-            if (self.pos < self.data.len) self.pos += 1;
+            if (self.pos >= self.data.len) {
+                self.unterminated_quote = true;
+                return null;
+            }
+            self.pos += 1;
             return self.data[start + 1 .. self.pos - 1];
         }
 
@@ -789,6 +799,8 @@ fn expandIPv6(allocator: std.mem.Allocator, addr: []const u8) ![]u8 {
             while (iter.next()) |_| after += 1;
         }
 
+        // "::" stands for at least one group (RFC 4291 Section 2.2).
+        if (before + after > 7) return error.InvalidRData;
         const zeros_needed = 8 - before - after;
 
         var result: std.ArrayList(u8) = .empty;
@@ -1115,4 +1127,32 @@ test "SONNY-8428: ZoneParser frees the last owner name when it equals the origin
     );
     defer zone.deinit();
     try std.testing.expectEqual(@as(usize, 2), zone.records.items.len);
+}
+
+test "SONNY-8428: expandIPv6 rejects too many groups" {
+    const allocator = std.testing.allocator;
+    for ([_][]const u8{ "1:2:3:4:5:6:7:8::9", "::1:2:3:4:5:6:7:8:9", "1:2:3:4:5:6:7:8:9::" }) |addr| {
+        try std.testing.expectError(error.InvalidRData, expandIPv6(allocator, addr));
+    }
+    const longest = try expandIPv6(allocator, "1:2:3:4:5:6:7::");
+    defer allocator.free(longest);
+    try std.testing.expectEqualStrings("1:2:3:4:5:6:7:0", longest);
+}
+
+test "SONNY-8428: a lone trailing quote is an error" {
+    for ([_][]const u8{
+        "\"",
+        "$ORIGIN \"",
+        "www IN \"",
+        "www IN CNAME \"",
+        "www IN TYPE999 aa \"",
+    }) |content| {
+        var parser = ZoneParser.init(std.testing.allocator);
+        defer parser.deinit();
+        if (parser.parse(content)) |parsed| {
+            var zone = parsed;
+            zone.deinit();
+            return error.TestUnexpectedResult;
+        } else |_| {}
+    }
 }
