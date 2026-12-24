@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Memory ownership and cleanup on error paths in the resolvers, connection pool, TSIG and zone file parsers (SONNY-8428).
+
 ## [0.1.31] - 2026-12-21
 
 ### Changed
