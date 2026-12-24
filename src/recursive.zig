@@ -11,6 +11,7 @@
 //! following referrals through the DNS hierarchy.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const message_mod = @import("message");
 const name_mod = @import("name");
 const types_mod = @import("types");
@@ -170,6 +171,10 @@ const max_spurious_discards = types_mod.max_spurious_discards;
 ///   - `max_cname_mappings` (= 16): limits total unique CNAME records collected
 ///     from one response (storage bound, not traversal depth)
 const max_cname_chain_length: usize = 8;
+
+/// Test seam for the tests in this file: when set, sendQuery returns these
+/// bytes instead of using a socket. Compiled out of non-test builds.
+var test_responder: ?*const fn (query: []const u8, allocator: std.mem.Allocator) error{OutOfMemory}![]u8 = null;
 
 /// Recursive Resolver
 /// Performs full iterative resolution from root servers
@@ -467,16 +472,22 @@ pub const RecursiveResolver = struct {
                             }
 
                             if (new_servers.items.len > 0) {
+                                // Allocate before releasing anything, so a
+                                // failure leaves the current state intact.
+                                const new_zone = try self.allocator.dupe(u8, ref.zone);
+
                                 // Free previously owned zone and server memory
                                 if (owned_zone) |oz| self.allocator.free(oz);
                                 if (owned_servers) |*os| os.deinit(self.allocator);
 
-                                // Transfer ownership: new_servers becomes owned_servers
+                                // Transfer ownership: new_servers becomes owned_servers.
+                                // Reset it so its errdefer has nothing left to free.
                                 owned_servers = new_servers;
+                                new_servers = .empty;
                                 current_servers = owned_servers.?.items;
 
-                                owned_zone = try self.allocator.dupe(u8, ref.zone);
-                                current_zone = owned_zone.?;
+                                owned_zone = new_zone;
+                                current_zone = new_zone;
                                 zone_depth += 1;
 
                                 // QA-AUDIT-05: Enforce max_depth to prevent
@@ -673,6 +684,10 @@ pub const RecursiveResolver = struct {
     /// embedded systems should verify that the OS provides adequate port entropy
     /// to mitigate DNS cache poisoning attacks (RFC 5452 Section 3).
     fn sendQuery(self: *Self, query: []const u8, server: ServerAddress) ![]u8 {
+        if (builtin.is_test) {
+            if (test_responder) |respond| return respond(query, self.allocator);
+        }
+
         const sock = try net.socket(
             server.address.any.family,
             std.posix.SOCK.DGRAM,
@@ -2493,4 +2508,37 @@ test "PF-NEW-02: Referral.deinit with single server and address" {
     };
 
     ref.deinit(allocator);
+}
+
+/// Test responder: every NS query gets a referral for the queried name with
+/// one in-zone glue address. For type A, names starting with "w" are an alias
+/// of "b.test" and all others have the address 127.0.0.1.
+fn respondWithReferrals(query: []const u8, allocator: std.mem.Allocator) error{OutOfMemory}![]u8 {
+    const referral = "\xc0\x0c\x00\x02\x00\x01\x00\x00\x00\x3c\x00\x06\x03ns1\xc0\x0c" ++
+        "\x03ns1\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x7f\x00\x00\x01";
+    const alias = "\xc0\x0c\x00\x05\x00\x01\x00\x00\x00\x3c\x00\x08\x01b\x04test\x00";
+    const address = "\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x7f\x00\x00\x01";
+
+    const is_ns = std.mem.readInt(u16, query[query.len - 4 ..][0..2], .big) == 2;
+    const is_alias = !is_ns and std.ascii.toLower(query[13]) == 'w';
+    const records: []const u8 = if (is_ns) referral else if (is_alias) alias else address;
+
+    const resp = try std.mem.concat(allocator, u8, &.{ query, records });
+    resp[2] = 0x84; // QR=1, AA=1
+    if (is_ns) {
+        resp[9] = 1; // NSCOUNT
+        resp[11] = 1; // ARCOUNT
+    } else {
+        resp[7] = 1; // ANCOUNT
+    }
+    return resp;
+}
+
+test "SONNY-8428: referrals beyond max_depth release the server list once" {
+    test_responder = respondWithReferrals;
+    defer test_responder = null;
+
+    var resolver = try RecursiveResolver.init(std.testing.allocator, .{ .max_depth = 2 });
+    defer resolver.deinit();
+    try std.testing.expectError(error.MaxDepthExceeded, resolver.resolve("a.b.c.d.test", .a));
 }
