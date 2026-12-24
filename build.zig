@@ -224,7 +224,6 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "build_options", .module = build_options_mod },
             .{ .name = "record", .module = record_mod },
-            .{ .name = "message", .module = message_mod },
         },
     });
     if (parallel_mod) |pm| {
@@ -490,10 +489,9 @@ pub fn build(b: *std.Build) void {
             .{ .name = "clock", .module = clock_mod },
         },
     });
-    // parallelValidateSignatures / prefetchEntriesParallel need the parallel
+    // parallelValidateSignatures needs the parallel
     // module (QC-1, same dormant-compile class as parseRecordsParallel).
     if (parallel_mod) |pm| dnssec_mod.addImport("parallel", pm);
-    if (parallel_mod) |pm| cache_prefetch_mod.addImport("parallel", pm);
 
     // Public API -- Server Failover and Load Balancing
     const failover_mod = b.addModule("failover", .{
@@ -649,7 +647,6 @@ pub fn build(b: *std.Build) void {
     tsig_mod.addImport("clock", clock_mod);
     sig0_mod.addImport("clock", clock_mod);
     enhanced_metrics_mod.addImport("clock", clock_mod);
-    if (parallel_mod) |pm| pm.addImport("clock", clock_mod);
 
     // GAP-0851: all OS entropy reads go through the shared fail-fast
     // helpers in src/util/random.zig (no catch-unreachable on entropy).
@@ -659,7 +656,6 @@ pub fn build(b: *std.Build) void {
     zone_transfer_mod.addImport("random", random_mod);
     failover_mod.addImport("random", random_mod);
     logging_mod.addImport("random", random_mod);
-    if (parallel_mod) |pm| pm.addImport("random", random_mod);
 
     const dns_mod = b.addModule("dns", .{
         .root_source_file = b.path("src/lib.zig"),
@@ -1417,7 +1413,6 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
-    if (parallel_mod) |pm| cache_prefetch_test.root_module.addImport("parallel", pm);
     const run_cache_prefetch_test = b.addRunArtifact(cache_prefetch_test);
     test_resolver_step.dependOn(&run_cache_prefetch_test.step);
 

@@ -14,7 +14,6 @@ const std = @import("std");
 const types = @import("types");
 const dns_cache = @import("dns_cache");
 const clock_mod = @import("clock");
-const parallel = @import("parallel");
 
 pub const Type = types.Type;
 pub const Class = types.Class;
@@ -319,31 +318,8 @@ pub fn checkAndSchedulePrefetch(
 }
 
 // ============================================================================
-// Parallel Cache Prefetch Integration
-// ============================================================================
-
-/// Prefetch multiple expiring cache entries in parallel using the thread pool.
-///
-/// For large prefetch batches (8+ entries), this dispatches prefetch evaluation
-/// across threads. Each entry is independently checked for expiration and
-/// query messages are built in parallel for expired entries.
-pub fn prefetchEntriesParallel(
-    entries: []const parallel.PrefetchEntry,
-    results: []parallel.PrefetchResult,
-    server: []const u8,
-) void {
-    parallel.parallelCachePrefetch(entries, results, server);
-}
-
-// ============================================================================
 // Tests
 // ============================================================================
-
-test "prefetchEntriesParallel type-check (Zig 0.16 dormant-breakage guard)" {
-    // Public wrapper around the parallel module; never referenced elsewhere, so
-    // its `@import("parallel")` was a dormant-compile landmine (QC-1).
-    _ = &prefetchEntriesParallel;
-}
 
 test "CachePrefetcher init/deinit" {
     const allocator = std.testing.allocator;

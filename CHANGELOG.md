@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+
+- `parallel.parallelBatchQuery`, `parallel.parallelCachePrefetch`, `cache_prefetch.prefetchEntriesParallel` and `parallel.task_allocator`: they built query messages but sent none (SONNY-8428).
+
 ### Fixed
 
 - Memory ownership, cleanup and input checks in the resolvers, transports, zone transfer, cache, connection pool, TSIG and zone file parsers. The caches keep at most 100 records per name and type. The connection pool now gives each connection to one caller at a time, so `max_connections_per_server` also limits concurrent callers (SONNY-8428).
