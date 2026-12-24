@@ -119,7 +119,16 @@ pub const Cache = struct {
             return;
         }
 
+        if (!cache_protection.hasValidLength(rr.rtype.toInt(), rr.class.toInt(), rr.rdata)) return;
+
         const now = timeSec();
+
+        var new = cache_protection.NewRecord{ .rdata = rr.rdata };
+        for (self.entries[0..self.count]) |entry| {
+            if (entry.rtype == rr.rtype and entry.class == rr.class and
+                std.ascii.eqlIgnoreCase(entry.name, domain) and
+                !entry.isExpired(now) and new.refusedBy(entry.rdata)) return;
+        }
 
         // Check if we need to evict entries
         if (self.count >= self.max_entries) {

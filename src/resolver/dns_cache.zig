@@ -172,19 +172,8 @@ pub const DnsCache = struct {
         return null;
     }
 
-    /// Address records have a fixed RDATA length (RFC 1035 Section 3.4.1,
-    /// RFC 3596 Section 2.2). Any other length cannot be used and is not cached.
-    fn hasValidLength(qtype: Type, qclass: Class, rdata: []const u8) bool {
-        if (qclass != .in) return true;
-        return switch (qtype) {
-            .a => rdata.len == 4,
-            .aaaa => rdata.len == 16,
-            else => true,
-        };
-    }
-
     pub fn putPositive(self: *Self, name: []const u8, qtype: Type, qclass: Class, rdata: []const u8, ttl: u32) !void {
-        if (!hasValidLength(qtype, qclass, rdata)) return;
+        if (!cache_protection.hasValidLength(qtype.toInt(), qclass.toInt(), rdata)) return;
         const clamped_ttl = self.clampTtl(ttl);
         if (clamped_ttl == 0) return;
 
@@ -503,7 +492,7 @@ pub const DnsCache = struct {
     /// big-endian length prefixes so PackedRdataIterator can walk them.
     /// A record that is already present is not added again.
     pub fn putRecord(self: *Self, name: []const u8, qtype: Type, qclass: Class, rdata: []const u8, ttl: u32) !void {
-        if (!hasValidLength(qtype, qclass, rdata)) return;
+        if (!cache_protection.hasValidLength(qtype.toInt(), qclass.toInt(), rdata)) return;
         const clamped_ttl = self.clampTtl(ttl);
         if (clamped_ttl == 0) return;
 
@@ -538,8 +527,9 @@ pub const DnsCache = struct {
             if (handle.value.entry_type == .positive and !handle.value.isExpired(now)) {
                 const old = handle.value.rdata;
                 var existing = PackedRdataIterator.init(old);
+                var new = cache_protection.NewRecord{ .rdata = rdata };
                 while (existing.next()) |segment| {
-                    if (std.mem.eql(u8, segment, rdata)) return;
+                    if (new.refusedBy(segment)) return;
                 }
                 const old_cap = @max(handle.value.rdata_capacity, old.len);
                 const seg_len = 2 + rdata.len;

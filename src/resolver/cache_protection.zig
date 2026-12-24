@@ -21,6 +21,34 @@
 
 const std = @import("std");
 
+/// Maximum number of records cached for one name and type. Further records are
+/// dropped; the entry stays valid.
+pub const max_records_per_type: usize = 100;
+
+/// Whether RDATA has the fixed length its type and class require (RFC 1035
+/// Section 3.4.1, RFC 3596 Section 2.2). Types without a fixed length pass.
+pub fn hasValidLength(rtype: u16, class: u16, rdata: []const u8) bool {
+    if (class != 1) return true; // IN
+    return switch (rtype) {
+        1 => rdata.len == 4, // A
+        28 => rdata.len == 16, // AAAA
+        else => true,
+    };
+}
+
+/// Decides whether a record may join the ones already cached for its name and
+/// type. Pass each cached record to `refusedBy`.
+pub const NewRecord = struct {
+    rdata: []const u8,
+    seen: usize = 0,
+
+    /// True if `cached` is the same record or the last one there is room for.
+    pub fn refusedBy(self: *NewRecord, cached: []const u8) bool {
+        self.seen += 1;
+        return self.seen >= max_records_per_type or std.mem.eql(u8, cached, self.rdata);
+    }
+};
+
 /// Cache protection configuration
 pub const CacheProtectionConfig = struct {
     /// Maximum TTL allowed for positive responses (default: 1 day)
