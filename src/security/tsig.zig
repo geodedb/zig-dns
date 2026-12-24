@@ -1564,3 +1564,18 @@ test "SONNY-8428: TsigRecord.parse frees the algorithm name on invalid other_len
         TsigRecord.parse(std.testing.allocator, buildTestTsigRdata(&buf, 7)),
     );
 }
+
+test "SONNY-8428: TsigRecord.parse cleans up on every allocation failure" {
+    const Helper = struct {
+        fn run(allocator: std.mem.Allocator, rdata: []const u8) !void {
+            var record = try TsigRecord.parse(allocator, rdata);
+            record.deinit(allocator);
+        }
+    };
+    var buf: [64]u8 = undefined;
+    try std.testing.checkAllAllocationFailures(
+        std.testing.allocator,
+        Helper.run,
+        .{buildTestTsigRdata(&buf, 6)},
+    );
+}

@@ -1053,3 +1053,50 @@ test "expandIPv6" {
     defer allocator.free(result3);
     try std.testing.expectEqualStrings("2001:db8:0:0:0:0:0:0", result3);
 }
+
+test "SONNY-8428: ZoneParser cleans up on every allocation failure" {
+    const content =
+        \\$ORIGIN example.com.
+        \\@ IN SOA ns1 admin 1 3600 600 86400 300
+        \\@ IN NS ns1
+        \\ns1 IN A 192.0.2.1
+        \\ns1 IN AAAA 2001:db8::1
+        \\mail IN MX 10 mail
+        \\txt IN TXT "one" "two"
+        \\_dns._udp IN SRV 1 2 53 ns1
+        \\@ IN CAA 0 issue "ca.example"
+        \\raw IN TYPE999 aa bb
+        \\$ORIGIN example.org.
+        \\www IN CNAME example.com.
+    ;
+    const Helper = struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var parser = ZoneParser.init(allocator);
+            defer parser.deinit();
+            var zone = try parser.parse(content);
+            zone.deinit();
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Helper.run, .{});
+}
+
+test "SONNY-8428: ZoneParser frees SOA names when a later field is invalid" {
+    var parser = ZoneParser.init(std.testing.allocator);
+    defer parser.deinit();
+    try std.testing.expectError(
+        error.InvalidRData,
+        parser.parse("example.com. IN SOA ns1.example.com. admin.example.com. x 1 1 1 1"),
+    );
+}
+
+test "SONNY-8428: ZoneParser frees the last owner name when it equals the origin" {
+    var parser = ZoneParser.init(std.testing.allocator);
+    defer parser.deinit();
+    var zone = try parser.parse(
+        \\$ORIGIN example.com.
+        \\@ IN A 192.0.2.1
+        \\www IN A 192.0.2.2
+    );
+    defer zone.deinit();
+    try std.testing.expectEqual(@as(usize, 2), zone.records.items.len);
+}

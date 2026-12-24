@@ -2542,3 +2542,26 @@ test "SONNY-8428: referrals beyond max_depth release the server list once" {
     defer resolver.deinit();
     try std.testing.expectError(error.MaxDepthExceeded, resolver.resolve("a.b.c.d.test", .a));
 }
+
+test "SONNY-8428: resolve cleans up on every allocation failure" {
+    test_responder = respondWithReferrals;
+    defer test_responder = null;
+
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+        var resolver = RecursiveResolver.init(failing.allocator(), .{}) catch continue;
+        defer resolver.deinit();
+
+        // Two referrals, an alias that restarts at the root, one more
+        // referral and the answer. Filling the cache is best-effort, so a
+        // failed allocation there still yields a result.
+        const result = resolver.resolve("www.a.test", .a) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        try std.testing.expectEqual(ResolveStatus.success, result.status);
+        failing.allocator().free(result.answer.?);
+        if (!failing.has_induced_failure) break;
+    }
+}

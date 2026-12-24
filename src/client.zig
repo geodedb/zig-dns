@@ -1116,3 +1116,47 @@ test "SONNY-8428: cached A record of the wrong length does not leak on lookup" {
     try std.testing.expectError(error.InvalidRdataLength, client.resolve("example.com", .a));
     try std.testing.expectError(error.InvalidRdataLength, client.resolve("example.com", .a));
 }
+
+test "SONNY-8428: Client.resolve cleans up on every allocation failure" {
+    const Mock = struct {
+        /// Alias answer: CNAME to "b" under the queried name plus
+        /// one A record for that target.
+        fn respondCname(_: ?*anyopaque, query: []const u8, _: stub_mod.ServerAddress, alloc: std.mem.Allocator) anyerror![]u8 {
+            const answers = "\xc0\x0c\x00\x05\x00\x01\x00\x00\x00\x3c\x00\x04\x01b\xc0\x0c" ++
+                "\x01b\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x7f\x00\x00\x01";
+            const resp = try std.mem.concat(alloc, u8, &.{ query, answers });
+            resp[2] = 0x81; // QR=1, RD=1
+            resp[3] = 0x80; // RA=1
+            resp[7] = 2; // ANCOUNT
+            return resp;
+        }
+    };
+
+    for ([_]StubResolver.MockResponder{ MockAResponder.respond, Mock.respondCname }) |responder| {
+        var fail_index: usize = 0;
+        while (true) : (fail_index += 1) {
+            var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+            const allocator = failing.allocator();
+            var client = Client.initWithConfig(allocator, .{
+                .servers = &[_][]const u8{"192.0.2.1"},
+                .cache_size = 16,
+            }) catch |err| switch (err) {
+                error.OutOfMemory => continue,
+                else => return err,
+            };
+            defer client.deinit();
+            client.stub.?.setMockResponder(responder, null);
+
+            // Fresh answer first, then the cached one. The cache is
+            // best-effort, so a failed allocation may still yield a result.
+            for (0..2) |_| {
+                var result = client.resolve("example.com", .a) catch |err| switch (err) {
+                    error.OutOfMemory, error.NoAnswer => continue,
+                    else => return err,
+                };
+                result.deinit(allocator);
+            }
+            if (!failing.has_induced_failure) break;
+        }
+    }
+}
