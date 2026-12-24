@@ -4,7 +4,7 @@
 //! Parallel DNS operations using thread-pool scheduling.
 //!
 //! Provides high-performance parallel implementations of compute-intensive
-//! DNS operations: zone transfer parsing and structural checks of DNSSEC data.
+//! DNS operations: parsing the records of a zone transfer.
 //!
 //! ## Overview
 //!
@@ -22,19 +22,8 @@
 //! ```zig
 //! const parallel = @import("parallel.zig");
 //!
-//! // Validate multiple DNSSEC signatures in parallel
-//! var inputs: [4]parallel.DnssecValidateInput = undefined;
-//! var results: [4]parallel.DnssecValidateResult = undefined;
-//!
-//! for (&inputs) |*input| {
-//!     input.* = .{
-//!         .rrsig = rrsig_rdata,
-//!         .rrset = rrset_records,
-//!         .dnskey = dnskey_rdata,
-//!     };
-//! }
-//!
-//! parallel.parallelDnssecValidate(&inputs, &results);
+//! var results: [64]parallel.ParsedRecord = undefined;
+//! parallel.parallelZoneRecordParse(allocator, raw_records[0..64], &results);
 //! ```
 //!
 //! ## Performance Thresholds
@@ -42,7 +31,6 @@
 //! | Operation           | Threshold  | Sequential Below |
 //! |---------------------|------------|------------------|
 //! | Zone Record Parse   | 64 records | Yes              |
-//! | DNSSEC Validation   | 2 sigs     | Yes              |
 
 const std = @import("std");
 const record = @import("record");
@@ -52,14 +40,6 @@ const thread_pool_enabled = @import("build_options").thread_pool;
 const tp = if (thread_pool_enabled) @import("thread_pool") else struct {};
 
 const MAX_CHUNKS = 64;
-
-/// Minimum input count before parallelizing DNSSEC structural validation.
-/// validateDnssec is only a handful of length/field checks (tens of ns, no
-/// crypto or allocation), so thread-pool dispatch (microseconds per chunk)
-/// is a net loss for small batches — a DNS response carries only a few
-/// RRSIGs. Stay sequential until the batch is large enough to amortize the
-/// dispatch (PF-NEW-41, #220).
-const PARALLEL_DNSSEC_THRESHOLD: usize = 256;
 
 /// 0.16.0 shim: std.Thread.Mutex was moved (shared, see src/util/sync.zig).
 const Mutex = @import("sync").Mutex;
@@ -242,154 +222,6 @@ fn parseRecord(allocator: std.mem.Allocator, raw: []const u8) ParsedRecord {
 }
 
 // ============================================================================
-// Parallel DNSSEC Validation
-// ============================================================================
-
-/// DNSSEC validation input using parsed library types.
-///
-/// Callers should parse RRSIG/DNSKEY records via `ResourceRecord.parseRRSIG()`
-/// and `ResourceRecord.parseDNSKEY()` before submitting for parallel validation.
-pub const DnssecValidateInput = struct {
-    /// Parsed RRSIG record data (wire-format bytes for the RRSIG RDATA)
-    rrsig: []const u8,
-    /// Wire-format records in the RRset being validated
-    rrset: []const []const u8,
-    /// Parsed DNSKEY record data (wire-format bytes for the DNSKEY RDATA)
-    dnskey: []const u8,
-};
-
-/// DNSSEC validation result
-pub const DnssecValidateResult = struct {
-    /// Whether the signature validated successfully
-    valid: bool,
-    /// Error code: null=success, 1=invalid_input, 2=empty_rrset,
-    /// 3=parse_error, 4=verification_failed
-    error_code: ?u8,
-};
-
-/// Context for parallel DNSSEC validation
-pub const DnssecValidateContext = struct {
-    inputs: []const DnssecValidateInput,
-    results: []DnssecValidateResult,
-};
-
-/// Chunk context for a single DNSSEC validation chunk
-const DnssecChunk = struct {
-    inputs: []const DnssecValidateInput,
-    results: []DnssecValidateResult,
-    done: bool = false,
-
-    fn run(self: *DnssecChunk) void {
-        for (self.inputs, 0..) |input, i| {
-            self.results[i] = validateDnssec(input);
-        }
-        self.done = true;
-    }
-};
-
-fn dnssecChunkFn(ctx_ptr: *anyopaque, _: *tp.TaskContext) void {
-    const chunk: *DnssecChunk = @ptrCast(@alignCast(ctx_ptr));
-    chunk.run();
-}
-
-/// Validate multiple DNSSEC signatures in parallel.
-///
-/// Each RRSIG verification is independent, making this ideal
-/// for validating responses with multiple signed RRsets.
-///
-/// Parameters:
-/// - inputs: Array of (rrsig, rrset, dnskey) tuples
-/// - results: Array to store validation results
-///
-/// Threshold: Uses parallel processing for 2+ signatures
-pub fn parallelDnssecValidate(
-    inputs: []const DnssecValidateInput,
-    results: []DnssecValidateResult,
-) void {
-    std.debug.assert(inputs.len == results.len);
-
-    if (!thread_pool_enabled or inputs.len < PARALLEL_DNSSEC_THRESHOLD) {
-        for (inputs, 0..) |input, i| {
-            results[i] = validateDnssec(input);
-        }
-        return;
-    }
-
-    const pool = getPool();
-    const n_chunks = @min(MAX_CHUNKS, inputs.len);
-    const chunk_size = (inputs.len + n_chunks - 1) / n_chunks;
-
-    var chunks: [MAX_CHUNKS]DnssecChunk = undefined;
-    var tasks: [MAX_CHUNKS]tp.BatchTask = undefined;
-    var n: usize = 0;
-
-    var offset: usize = 0;
-    while (offset < inputs.len) : (n += 1) {
-        const end = @min(offset + chunk_size, inputs.len);
-        chunks[n] = .{
-            .inputs = inputs[offset..end],
-            .results = results[offset..end],
-        };
-        tasks[n] = .{ .task_fn = dnssecChunkFn, .ctx = &chunks[n] };
-        offset = end;
-    }
-
-    runChunks(pool, tasks[0..n], chunks[0..n]);
-}
-
-fn validateDnssec(input: DnssecValidateInput) DnssecValidateResult {
-    // Validate RRSIG and DNSKEY wire-format structure and cross-check fields.
-    // Full cryptographic verification requires an allocator (for building signed
-    // data buffers) and is deferred to the dnssec.Validator. This parallel step
-    // performs structural validation that filters out clearly invalid signatures
-    // before the more expensive crypto verification.
-
-    if (input.rrsig.len == 0 or input.dnskey.len == 0) {
-        return .{ .valid = false, .error_code = 1 };
-    }
-    if (input.rrset.len == 0) {
-        return .{ .valid = false, .error_code = 2 };
-    }
-
-    // RRSIG RDATA must be at least 18 bytes (RFC 4034 Section 3.1):
-    // type_covered(2) + algorithm(1) + labels(1) + original_ttl(4) +
-    // sig_expiration(4) + sig_inception(4) + key_tag(2) = 18 bytes minimum
-    // plus signer name (at least 1 byte for root) and signature data
-    if (input.rrsig.len < 19) {
-        return .{ .valid = false, .error_code = 3 };
-    }
-
-    // DNSKEY RDATA must be at least 4 bytes (RFC 4034 Section 2.1):
-    // flags(2) + protocol(1) + algorithm(1) + public_key(variable)
-    if (input.dnskey.len < 5) {
-        return .{ .valid = false, .error_code = 3 };
-    }
-
-    // Cross-check: RRSIG algorithm must match DNSKEY algorithm
-    const rrsig_algorithm = input.rrsig[2];
-    const dnskey_algorithm = input.dnskey[3];
-    if (rrsig_algorithm != dnskey_algorithm) {
-        return .{ .valid = false, .error_code = 4 };
-    }
-
-    // Cross-check: DNSKEY protocol must be 3 (RFC 4034 Section 2.1.2)
-    const dnskey_protocol = input.dnskey[2];
-    if (dnskey_protocol != 3) {
-        return .{ .valid = false, .error_code = 4 };
-    }
-
-    // Validate each RRset member has minimum wire-format length
-    for (input.rrset) |rr_data| {
-        // Minimum RR: 1 byte name + 10 bytes (type+class+ttl+rdlength)
-        if (rr_data.len < 11) {
-            return .{ .valid = false, .error_code = 3 };
-        }
-    }
-
-    return .{ .valid = true, .error_code = null };
-}
-
-// ============================================================================
 // Tests
 // ============================================================================
 
@@ -405,58 +237,6 @@ test "parallel zone record parse" {
     }
 
     parallelZoneRecordParse(allocator, &raw_records, &results);
-
-    for (results) |result| {
-        try std.testing.expect(result.valid);
-    }
-}
-
-test "parallel dnssec validate" {
-    // Build valid RRSIG RDATA (>= 19 bytes): type_covered(2) + algorithm(1) +
-    // labels(1) + original_ttl(4) + sig_expiration(4) + sig_inception(4) +
-    // key_tag(2) + signer_name(1=root) + signature(1+)
-    const rrsig_data = [_]u8{
-        0x00, 0x01, // type_covered = A
-        0x0D, // algorithm = ECDSAP256SHA256 (13)
-        0x02, // labels = 2
-        0x00, 0x00, 0x0E, 0x10, // original_ttl = 3600
-        0x67, 0x00, 0x00, 0x00, // sig_expiration
-        0x66, 0x00, 0x00, 0x00, // sig_inception
-        0x12, 0x34, // key_tag
-        0x00, // signer name (root ".")
-        0xAA, 0xBB, // signature bytes
-    };
-
-    // Build valid DNSKEY RDATA (>= 5 bytes): flags(2) + protocol(1) + algorithm(1) + pubkey(1+)
-    const dnskey_data = [_]u8{
-        0x01, 0x01, // flags (zone key + SEP)
-        0x03, // protocol = 3 (DNSSEC)
-        0x0D, // algorithm = ECDSAP256SHA256 (13) — matches RRSIG
-        0xCC, 0xDD, // public key bytes
-    };
-
-    // Build minimal valid RRset member (1 byte name + 10 bytes header)
-    const rrset_member = [_]u8{
-        0x00, // root name
-        0x00, 0x01, // type = A
-        0x00, 0x01, // class = IN
-        0x00, 0x00, 0x0E, 0x10, // ttl = 3600
-        0x00, 0x04, // rdlength = 4
-        0x01, 0x02, 0x03, 0x04, // rdata (IP)
-    };
-
-    var inputs: [4]DnssecValidateInput = undefined;
-    var results: [4]DnssecValidateResult = undefined;
-
-    for (&inputs) |*input| {
-        input.* = .{
-            .rrsig = &rrsig_data,
-            .rrset = &[_][]const u8{&rrset_member},
-            .dnskey = &dnskey_data,
-        };
-    }
-
-    parallelDnssecValidate(&inputs, &results);
 
     for (results) |result| {
         try std.testing.expect(result.valid);
@@ -489,46 +269,6 @@ test "parallel zone record parse - invalid records" {
     }
 }
 
-test "parallel dnssec validate - empty rrsig" {
-    var inputs: [4]DnssecValidateInput = undefined;
-    var results: [4]DnssecValidateResult = undefined;
-
-    for (&inputs) |*input| {
-        input.* = .{
-            .rrsig = "", // Empty
-            .rrset = &[_][]const u8{"rr1"},
-            .dnskey = "dnskey",
-        };
-    }
-
-    parallelDnssecValidate(&inputs, &results);
-
-    for (results) |result| {
-        try std.testing.expect(!result.valid);
-        try std.testing.expectEqual(@as(?u8, 1), result.error_code);
-    }
-}
-
-test "parallel dnssec validate - empty rrset" {
-    var inputs: [4]DnssecValidateInput = undefined;
-    var results: [4]DnssecValidateResult = undefined;
-
-    for (&inputs) |*input| {
-        input.* = .{
-            .rrsig = "rrsig",
-            .rrset = &[_][]const u8{}, // Empty
-            .dnskey = "dnskey",
-        };
-    }
-
-    parallelDnssecValidate(&inputs, &results);
-
-    for (results) |result| {
-        try std.testing.expect(!result.valid);
-        try std.testing.expectEqual(@as(?u8, 2), result.error_code);
-    }
-}
-
 test "SONNY-4867 serial operations above every dispatch threshold never initialize a pool" {
     if (thread_pool_enabled) return;
     deinitPool();
@@ -540,15 +280,6 @@ test "SONNY-4867 serial operations above every dispatch threshold never initiali
     parallelZoneRecordParse(std.testing.allocator, &records, &parsed);
     for (parsed) |result| try std.testing.expect(result.valid);
 
-    // Invalid inputs still produce real structural validation results.
-    const invalid: DnssecValidateInput = .{ .rrsig = "", .rrset = &.{}, .dnskey = "" };
-    const validations = [_]DnssecValidateInput{invalid} ** PARALLEL_DNSSEC_THRESHOLD;
-    var validated: [PARALLEL_DNSSEC_THRESHOLD]DnssecValidateResult = undefined;
-    parallelDnssecValidate(&validations, &validated);
-    for (validated) |result| {
-        try std.testing.expect(!result.valid);
-        try std.testing.expectEqual(@as(?u8, 1), result.error_code);
-    }
     try std.testing.expect(!isPoolInitialized());
     deinitPool();
     try std.testing.expect(!isPoolInitialized());
@@ -582,8 +313,6 @@ test "pool lifecycle - init and deinit" {
 
 const max_items = 1025;
 const item_counts = [_]usize{ 1, 63, 64, 65, 127, 129, 1000, max_items };
-/// `marks[0..i]` stands for item `i` where an item can only carry a string.
-const marks: [max_items]u8 = @splat('x');
 
 /// Keeps the only worker of a test pool busy until the batch under test was
 /// submitted or, with `cancelled`, until it was cancelled.
@@ -655,17 +384,4 @@ fn checkZoneRecordParse(len: usize) !void {
 
 test "parallelZoneRecordParse parses every record once" {
     try checkEveryItem(checkZoneRecordParse);
-}
-
-fn checkDnssecValidate(len: usize) !void {
-    var inputs: [max_items]DnssecValidateInput = undefined;
-    var results: [max_items]DnssecValidateResult = undefined;
-    for (&inputs, 0..) |*input, i| input.* = .{ .rrsig = "", .rrset = &.{}, .dnskey = marks[0..i] };
-    @memset(&results, .{ .valid = true, .error_code = null });
-    parallelDnssecValidate(inputs[0..len], results[0..len]);
-    for (results[0..len]) |result| try std.testing.expectEqual(1, result.error_code);
-}
-
-test "parallelDnssecValidate checks every input once" {
-    try checkEveryItem(checkDnssecValidate);
 }

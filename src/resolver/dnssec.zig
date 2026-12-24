@@ -46,7 +46,6 @@ inline fn timeSec() i64 {
 const record = @import("record");
 const name_module = @import("name");
 const types = @import("types");
-const parallel = @import("parallel");
 const backend = @import("crypto_backend");
 
 const ResourceRecord = record.ResourceRecord;
@@ -1402,35 +1401,8 @@ fn findRrsig(rrsigs: []const ResourceRecord, covered_type: Type, full_message: [
 }
 
 // =========================================================================
-// Parallel DNSSEC Validation Integration
-// =========================================================================
-
-/// Validate multiple DNSSEC signatures in parallel using the thread pool.
-///
-/// For responses with multiple RRSIGs (2+), this dispatches structural
-/// validation across threads. Each input contains wire-format RRSIG RDATA,
-/// DNSKEY RDATA, and RRset members for cross-checking.
-///
-/// This performs structural validation (algorithm matching, protocol checks,
-/// wire format validation). Full cryptographic verification should still be
-/// done via `Validator.verifyRrsig()` for signatures that pass structural checks.
-pub fn parallelValidateSignatures(
-    inputs: []const parallel.DnssecValidateInput,
-    results: []parallel.DnssecValidateResult,
-) void {
-    parallel.parallelDnssecValidate(inputs, results);
-}
-
-// =========================================================================
 // Tests
 // =========================================================================
-
-test "parallelValidateSignatures type-check (Zig 0.16 dormant-breakage guard)" {
-    // Public wrapper around the parallel module; never referenced elsewhere, so
-    // its `@import("parallel")` was a dormant-compile landmine (QC-1). Force
-    // analysis so any breakage fails the build.
-    _ = &parallelValidateSignatures;
-}
 
 test "Validator.init and deinit" {
     var validator = Validator.init(std.testing.allocator);

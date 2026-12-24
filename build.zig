@@ -489,9 +489,6 @@ pub fn build(b: *std.Build) void {
             .{ .name = "clock", .module = clock_mod },
         },
     });
-    // parallelValidateSignatures needs the parallel
-    // module (QC-1, same dormant-compile class as parseRecordsParallel).
-    if (parallel_mod) |pm| dnssec_mod.addImport("parallel", pm);
 
     // Public API -- Server Failover and Load Balancing
     const failover_mod = b.addModule("failover", .{
@@ -1376,7 +1373,6 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
-    if (parallel_mod) |pm| dnssec_test.root_module.addImport("parallel", pm);
     const run_dnssec_test = b.addRunArtifact(dnssec_test);
     test_resolver_step.dependOn(&run_dnssec_test.step);
 

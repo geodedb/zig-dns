@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Removed
 
 - `parallel.parallelBatchQuery`, `parallel.parallelCachePrefetch`, `cache_prefetch.prefetchEntriesParallel` and `parallel.task_allocator`: they built query messages but sent none (SONNY-8428).
+- `parallel.parallelDnssecValidate` with its types and `dnssec.parallelValidateSignatures`: they checked the record structure only, not the signatures. Use `dnssec.Validator.verifyRrsig` (SONNY-8428).
 
 ### Fixed
 
