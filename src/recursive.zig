@@ -43,11 +43,6 @@ pub const DnsCache = dns_cache_mod.DnsCache;
 pub const StubResolver = stub_mod.StubResolver;
 pub const ServerAddress = stub_mod.ServerAddress;
 
-/// DUP-02: Reuse the canonical implementation from StubResolver instead of
-/// maintaining a duplicate copy. Both resolvers need identical validation
-/// logic, so a single source of truth prevents divergence.
-const responseMatchesQuery = StubResolver.responseMatchesQuery;
-
 /// Root DNS Servers (as of 2024)
 /// These are the starting points for recursive resolution
 pub const RootServers = struct {
@@ -659,18 +654,15 @@ pub const RecursiveResolver = struct {
                 else => continue,
             };
 
-            if (response.len >= 2) {
-                const resp_id = std.mem.readInt(u16, response[0..2], .big);
-                if (resp_id == id) {
-                    // Parse once here; reuse the parsed Message in callers (PF-19)
-                    const msg = Message.parse(response) catch {
-                        self.allocator.free(response);
-                        continue;
-                    };
-                    if (responseMatchesQuery(msg, query_name, qtype, .in)) {
+            if (message_mod.isReplyTo(response, query)) {
+                // Parse once here; reuse the parsed Message in callers (PF-19)
+                if (Message.parse(response)) |msg| {
+                    // Without a question the 0x20 check has nothing to compare:
+                    // try the next server.
+                    if (msg.header.qdcount != 0 or !self.config.case_randomization) {
                         return QueryResult{ .response = response, .msg = msg };
                     }
-                }
+                } else |_| {}
             }
             self.allocator.free(response);
         }
@@ -699,15 +691,6 @@ pub const RecursiveResolver = struct {
         );
         defer net.close(sock);
 
-        // Set timeout
-        const timeout_sec = self.config.timeout_ms / 1000;
-        const timeout_usec = (self.config.timeout_ms % 1000) * 1000;
-        const timeout = std.os.linux.timeval{
-            .sec = @intCast(timeout_sec),
-            .usec = @intCast(timeout_usec),
-        };
-        try std.posix.setsockopt(sock, std.os.linux.SOL.SOCKET, std.os.linux.SO.RCVTIMEO, std.mem.asBytes(&timeout));
-
         // Send query
         _ = try net.sendto(sock, query, 0, &server.address.any, server.address.getOsSockLen());
 
@@ -715,9 +698,15 @@ pub const RecursiveResolver = struct {
         // SEC-AUDIT-02: Limit discarded packets to prevent CPU pinning from flood attacks.
         var discards = types_mod.SpuriousDiscardCounter{};
         while (true) {
-            if (timeMilli() - start_ms >= self.config.timeout_ms) {
-                return error.Timeout;
-            }
+            // Wait only for what is left of the timeout, so that discarded
+            // datagrams do not extend it.
+            const remaining_ms = @as(i64, self.config.timeout_ms) - (timeMilli() - start_ms);
+            if (remaining_ms <= 0) return error.Timeout;
+            const timeout = std.os.linux.timeval{
+                .sec = @intCast(@divTrunc(remaining_ms, 1000)),
+                .usec = @intCast(@mod(remaining_ms, 1000) * 1000),
+            };
+            try std.posix.setsockopt(sock, std.os.linux.SOL.SOCKET, std.os.linux.SO.RCVTIMEO, std.mem.asBytes(&timeout));
 
             // Receive response (capture source)
             // 4096 bytes matches EDNS default max payload (RFC 6891).
@@ -733,7 +722,10 @@ pub const RecursiveResolver = struct {
                 else => return err,
             };
 
-            if (!net.Address.eql(src_addr, server.address)) {
+            // A datagram that does not answer the query must not end the wait.
+            if (!net.Address.eql(src_addr, server.address) or
+                !message_mod.isReplyTo(buffer[0..recv_len], query))
+            {
                 discards.increment() catch return error.TooManySpuriousPackets;
                 continue;
             }
@@ -1976,6 +1968,7 @@ test "PF-19: responseMatchesQuery accepts pre-parsed Message" {
     const msg = try Message.parse(response);
 
     // responseMatchesQuery should accept the pre-parsed Message
+    const responseMatchesQuery = StubResolver.responseMatchesQuery;
     try std.testing.expect(responseMatchesQuery(msg, "example.com", .a, .in));
 
     // Mismatched type should fail

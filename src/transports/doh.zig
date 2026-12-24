@@ -53,6 +53,7 @@
 
 const std = @import("std");
 const channel = @import("channel");
+const message_mod = @import("message");
 
 pub const Channel = channel.Channel;
 pub const ChannelKind = channel.ChannelKind;
@@ -254,6 +255,8 @@ pub const DoHTransport = struct {
                 return error.MessageTooLarge;
             }
 
+            if (!message_mod.isReplyTo(response.body, wire_req)) return error.ResponseMismatch;
+
             return try self.allocator.dupe(u8, response.body);
         } else {
             // POST method: send wire format in body
@@ -275,6 +278,8 @@ pub const DoHTransport = struct {
             if (response.body.len > max_response_size) {
                 return error.MessageTooLarge;
             }
+
+            if (!message_mod.isReplyTo(response.body, wire_req)) return error.ResponseMismatch;
 
             return try self.allocator.dupe(u8, response.body);
         }

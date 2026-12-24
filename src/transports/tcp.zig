@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const channel = @import("channel");
+const message_mod = @import("message");
 const io = @import("transport_io");
 const net = @import("net_compat");
 
@@ -71,6 +72,7 @@ pub const TcpTransport = struct {
             total_read += n;
         }
 
+        if (!message_mod.isReplyTo(response, wire_req)) return error.ResponseMismatch;
         return response;
     }
 

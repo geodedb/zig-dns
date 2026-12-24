@@ -74,6 +74,7 @@
 
 const std = @import("std");
 const channel = @import("channel");
+const message_mod = @import("message");
 const clock = @import("clock");
 
 // GAP-0877: `std.time.milliTimestamp` does not exist in Zig 0.16.0; the
@@ -310,6 +311,9 @@ pub const DoTTransport = struct {
         // RFC 7858: Use same framing as TCP (2-byte length prefix)
         // SECURITY (SEC-SCAN-04): Bounds check before @intCast to u16 (CWE-681)
         if (wire_req.len > std.math.maxInt(u16)) return error.MessageTooLong;
+        // After an error the position in the stream is unknown: do not reuse
+        // the connection.
+        errdefer closeImpl(ctx);
         var length_prefix: [2]u8 = undefined;
         std.mem.writeInt(u16, &length_prefix, @intCast(wire_req.len), .big);
 
@@ -351,6 +355,7 @@ pub const DoTTransport = struct {
             total_read += n;
         }
 
+        if (!message_mod.isReplyTo(response, wire_req)) return error.ResponseMismatch;
         self.last_used = timeMilli();
         return response;
     }

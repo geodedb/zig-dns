@@ -545,6 +545,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/transports/udp.zig"),
         .target = target,
         .imports = &.{
+            .{ .name = "message", .module = message_mod },
             .{ .name = "channel", .module = channel_mod },
             .{ .name = "types", .module = types_mod },
             .{ .name = "net_compat", .module = net_compat_mod },
@@ -556,6 +557,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/transports/tcp.zig"),
         .target = target,
         .imports = &.{
+            .{ .name = "message", .module = message_mod },
             .{ .name = "channel", .module = channel_mod },
             .{ .name = "transport_io", .module = transport_io_mod },
             .{ .name = "net_compat", .module = net_compat_mod },
@@ -567,6 +569,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/transports/dot.zig"),
         .target = target,
         .imports = &.{
+            .{ .name = "message", .module = message_mod },
             .{ .name = "channel", .module = channel_mod },
         },
     });
@@ -576,6 +579,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/transports/doh.zig"),
         .target = target,
         .imports = &.{
+            .{ .name = "message", .module = message_mod },
             .{ .name = "channel", .module = channel_mod },
         },
     });
@@ -585,6 +589,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/transports/doq.zig"),
         .target = target,
         .imports = &.{
+            .{ .name = "message", .module = message_mod },
             .{ .name = "channel", .module = channel_mod },
             .{ .name = "dns_build_options", .module = build_options_mod },
         },
@@ -595,6 +600,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/transports/connection_pool.zig"),
         .target = target,
         .imports = &.{
+            .{ .name = "message", .module = message_mod },
             .{ .name = "transport_io", .module = transport_io_mod },
             .{ .name = "net_compat", .module = net_compat_mod },
             .{ .name = "sync", .module = sync_mod },
@@ -1270,6 +1276,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .imports = &.{
+                .{ .name = "message", .module = message_mod },
                 .{ .name = "transport_io", .module = transport_io_mod },
                 .{ .name = "net_compat", .module = net_compat_mod },
                 .{ .name = "sync", .module = sync_mod },

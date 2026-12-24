@@ -352,6 +352,34 @@ pub fn buildQueryBuf(buf: *[max_query_size]u8, id: u16, domain: []const u8, qtyp
     return buf[0..end];
 }
 
+/// Whether `reply` answers `query`, both in wire format: QR bit set, same ID and
+/// opcode, and the same single question (RFC 5452 Section 9.1). Names are
+/// compared without regard to ASCII case (RFC 4343).
+///
+/// A reply without a question is accepted only with an RCODE by which the server
+/// says that it did not process the query (RFC 1035 Section 4.1.1): FORMERR,
+/// SERVFAIL, NOTIMP or REFUSED. Such a reply says nothing about any name. It is
+/// also accepted if the query has no question itself, and for UPDATE, whose
+/// replies may leave out all sections (RFC 2136 Section 3.8).
+pub fn isReplyTo(reply: []const u8, query: []const u8) bool {
+    const r = Header.parse(reply) catch return false;
+    const q = Header.parse(query) catch return false;
+    if (!r.qr or r.id != q.id or r.opcode != q.opcode) return false;
+
+    if (r.qdcount == 0) {
+        if (q.qdcount == 0 or q.opcode == .update) return true;
+        return switch (r.rcode) {
+            .format_error, .server_failure, .not_implemented, .refused => true,
+            else => false,
+        };
+    }
+    if (r.qdcount != 1 or q.qdcount != 1) return false;
+
+    const rq = Question.parse(reply, header_mod.header_size) catch return false;
+    const qq = Question.parse(query, header_mod.header_size) catch return false;
+    return rq.qtype == qq.qtype and rq.qclass == qq.qclass and rq.qname.eql(qq.qname, reply, query);
+}
+
 test "Message.parse simple query" {
     // DNS query for example.com A record
     const data = [_]u8{
@@ -696,4 +724,64 @@ test "Message.parse accepts count at max_section_count boundary" {
     } else |err| {
         try std.testing.expect(err != error.MessageTooLarge);
     }
+}
+
+test "SONNY-8428: isReplyTo compares header and question" {
+    var query_buf: [max_query_size]u8 = undefined;
+    const query = try buildQueryBuf(&query_buf, 0x1234, "example.com", .a, .in, true, true);
+    // Header and question, without the OPT record of the query.
+    var reply: [29]u8 = query[0..29].*;
+    reply[2] |= 0x80;
+    reply[11] = 0;
+    try std.testing.expect(isReplyTo(&reply, query));
+
+    // Other letter case is the same name.
+    reply[13] ^= 0x20;
+    try std.testing.expect(isReplyTo(&reply, query));
+
+    // One changed byte each: ID (both bytes), QR bit, opcode, QDCOUNT, name,
+    // type, class.
+    for ([_]struct { at: usize, xor: u8 }{
+        .{ .at = 0, .xor = 1 },
+        .{ .at = 1, .xor = 1 },
+        .{ .at = 2, .xor = 0x80 },
+        .{ .at = 2, .xor = 0x20 },
+        .{ .at = 5, .xor = 1 },
+        .{ .at = 5, .xor = 3 },
+        .{ .at = 13, .xor = 1 },
+        .{ .at = 26, .xor = 1 },
+        .{ .at = 28, .xor = 1 },
+    }) |change| {
+        var changed = reply;
+        changed[change.at] ^= change.xor;
+        try std.testing.expect(!isReplyTo(&changed, query));
+    }
+
+    // Truncated anywhere, and a query is not a reply to itself.
+    for (0..reply.len) |len| try std.testing.expect(!isReplyTo(reply[0..len], query));
+    try std.testing.expect(!isReplyTo(query, query));
+}
+
+test "SONNY-8428: isReplyTo accepts a missing question only with an error that explains it" {
+    var query_buf: [max_query_size]u8 = undefined;
+    const query = try buildQueryBuf(&query_buf, 0x1234, "example.com", .a, .in, true, false);
+    for (0..16) |rcode| {
+        const reply = [_]u8{ 0x12, 0x34, 0x81, @intCast(rcode) } ++ [_]u8{0} ** 8;
+        const explains = rcode == 1 or rcode == 2 or rcode == 4 or rcode == 5;
+        try std.testing.expectEqual(explains, isReplyTo(&reply, query));
+        // An UPDATE reply may always leave it out.
+        query[2] = 0x28;
+        const update_reply = [_]u8{ 0x12, 0x34, 0xA8, @intCast(rcode) } ++ [_]u8{0} ** 8;
+        try std.testing.expect(isReplyTo(&update_reply, query));
+        query[2] = 0x01;
+    }
+}
+
+test "SONNY-8428: isReplyTo follows compression in the reply" {
+    var query_buf: [max_query_size]u8 = undefined;
+    const query = try buildQueryBuf(&query_buf, 0x1234, "a", .a, .in, true, false);
+    // Bytes 8 to 10 (the last two counts) are the name "a".
+    const head = "\x12\x34\x81\x00\x00\x01\x00\x00\x01a\x00\x00";
+    try std.testing.expect(!isReplyTo(head ++ "\xc0\x0c\x00\x01\x00\x01", query)); // points to itself
+    try std.testing.expect(isReplyTo(head ++ "\xc0\x08\x00\x01\x00\x01", query));
 }

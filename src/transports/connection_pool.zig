@@ -17,6 +17,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const io = @import("transport_io");
 const net = @import("net_compat");
+const message_mod = @import("message");
 const clock = @import("clock");
 
 inline fn timeMilli() i64 {
@@ -522,11 +523,6 @@ pub const ConnectionPool = struct {
     }
 };
 
-/// Whether a DNS message carries the given ID.
-fn hasId(message: []const u8, id: u16) bool {
-    return message.len >= 2 and std.mem.readInt(u16, message[0..2], .big) == id;
-}
-
 /// Pipelined query batch
 pub const PipelinedBatch = struct {
     allocator: std.mem.Allocator,
@@ -613,15 +609,15 @@ pub const PipelinedBatch = struct {
         }
 
         // Responses may arrive in any order (RFC 7766 Section 6.2.1.1): match
-        // them to the open queries by ID. After a failed read the position in
-        // the stream is lost, so the error applies to every open query.
+        // them to the open queries by ID and question. After a failed read the
+        // position in the stream is lost, so the error applies to every open query.
         for (0..self.queries.items.len) |_| {
             const response = self.readResponse(fd, timeout_ms) catch |err| return self.failOpenQueries(err);
             const q = for (self.queries.items) |*q| {
-                if (!q.completed and hasId(response, q.id)) break q;
+                if (!q.completed and message_mod.isReplyTo(response, q.wire_data)) break q;
             } else {
                 self.allocator.free(response);
-                return self.failOpenQueries(error.ResponseIdMismatch);
+                return self.failOpenQueries(error.ResponseMismatch);
             };
             q.response = response;
             q.completed = true;
@@ -716,9 +712,7 @@ pub const PooledTcpTransport = struct {
             total_read += n;
         }
 
-        if (wire_req.len < 2 or !hasId(response, std.mem.readInt(u16, wire_req[0..2], .big))) {
-            return error.ResponseIdMismatch;
-        }
+        if (!message_mod.isReplyTo(response, wire_req)) return error.ResponseMismatch;
 
         self.pool.release(handle, true, wire_req.len + 2, @as(u64, resp_len) + 2);
         return response;
@@ -792,11 +786,10 @@ pub const PooledTcpTransport = struct {
             }
 
             // Responses may arrive in any order (RFC 7766 Section 6.2.1.1):
-            // match them to the unanswered queries by message ID.
+            // match them to the unanswered queries by ID and question.
             const slot = for (queries, responses) |q, *resp| {
-                if (resp.* == null and q.len >= 2 and response.len >= 2 and
-                    std.mem.eql(u8, q[0..2], response[0..2])) break resp;
-            } else return error.ResponseIdMismatch;
+                if (resp.* == null and message_mod.isReplyTo(response, q)) break resp;
+            } else return error.ResponseMismatch;
 
             slot.* = response;
             total_recv += @as(u64, resp_len) + 2;

@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const channel = @import("channel");
+const message_mod = @import("message");
 const types_mod = @import("types");
 const net = @import("net_compat");
 const clock = @import("clock");
@@ -95,7 +96,10 @@ pub const UdpTransport = struct {
                 else => return err,
             };
 
-            if (!net.Address.eql(src_addr, self.address)) {
+            // A datagram that does not answer the query must not end the wait.
+            if (!net.Address.eql(src_addr, self.address) or
+                !message_mod.isReplyTo(buffer[0..recv_len], wire_req))
+            {
                 discards.increment() catch return error.TooManySpuriousPackets;
                 continue;
             }

@@ -549,45 +549,6 @@ fn performQuery(allocator: Allocator, options: *const QueryOptions) !void {
     // Parse response
     const response = try dns.message.Message.parse(response_data);
 
-    // Validate response (SEC-GAP-043: CWE-345)
-    // 1. Validate transaction ID matches
-    if (response.header.id != id) {
-        return error.TransactionIdMismatch;
-    }
-
-    // 2. Validate question section matches our query
-    if (response.header.qdcount > 0) {
-        var q_iter = response.questions();
-        if (try q_iter.next()) |q| {
-            // Validate QTYPE matches
-            if (q.qtype != options.qtype) {
-                return error.QuestionTypeMismatch;
-            }
-            // Validate QCLASS matches
-            if (q.qclass != options.qclass) {
-                return error.QuestionClassMismatch;
-            }
-            // Validate QNAME matches (compare the wire format representations)
-            const q_name_str = try q.qname.toString(allocator, response_data);
-            defer allocator.free(q_name_str);
-
-            // Normalize both names for comparison (remove trailing dots)
-            const query_name_normalized = if (options.name.len > 0 and options.name[options.name.len - 1] == '.')
-                options.name[0 .. options.name.len - 1]
-            else
-                options.name;
-
-            const response_name_normalized = if (q_name_str.len > 0 and q_name_str[q_name_str.len - 1] == '.')
-                q_name_str[0 .. q_name_str.len - 1]
-            else
-                q_name_str;
-
-            if (!std.ascii.eqlIgnoreCase(query_name_normalized, response_name_normalized)) {
-                return error.QuestionNameMismatch;
-            }
-        }
-    }
-
     // Output the response
     if (options.json) {
         try outputJson(allocator, writer, response, response_data);
@@ -642,36 +603,40 @@ fn sendUdp(allocator: Allocator, address: net_compat.Address, query_data: []cons
     const sock = try net_compat.socket(address.any.family, std.posix.SOCK.DGRAM, 0);
     defer net_compat.close(sock);
 
-    // Set timeout
-    const timeout_us: i64 = @as(i64, timeout_secs) * 1_000_000;
-    const timeout = std.posix.timeval{
-        .sec = @intCast(@divFloor(timeout_us, 1_000_000)),
-        .usec = @intCast(@mod(timeout_us, 1_000_000)),
-    };
-    try std.posix.setsockopt(sock, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&timeout));
-
     // Send query
     _ = try net_compat.sendto(sock, query_data, 0, &address.any, address.getOsSockLen());
 
-    // Receive response with source validation (SEC-GAP-042)
     const response_buf = try allocator.alloc(u8, 65535);
     errdefer allocator.free(response_buf);
 
-    // Capture source address to validate it matches expected server
-    var source_addr: std.posix.sockaddr = undefined;
-    var source_addr_len: std.posix.socklen_t = @sizeOf(@TypeOf(source_addr));
+    // Datagrams from elsewhere (SEC-GAP-042) or that do not answer the query
+    // (SEC-GAP-043: CWE-345) are ignored until the timeout.
+    const start_ms = milliTimestamp();
+    var discards = dns.types.SpuriousDiscardCounter{};
+    while (true) {
+        const remaining_ms = @as(i64, timeout_secs) * 1000 - (milliTimestamp() - start_ms);
+        if (remaining_ms <= 0) return error.Timeout;
+        const timeout = std.posix.timeval{
+            .sec = @intCast(@divTrunc(remaining_ms, 1000)),
+            .usec = @intCast(@mod(remaining_ms, 1000) * 1000),
+        };
+        try std.posix.setsockopt(sock, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&timeout));
 
-    // On any error return below, the errdefer above frees response_buf
-    // exactly once; explicit frees here would double-free (GAP-0875).
-    const recv_len = try net_compat.recvfrom(sock, response_buf, 0, &source_addr, &source_addr_len);
+        var source_addr = std.mem.zeroes(net_compat.Address);
+        var source_addr_len: std.posix.socklen_t = @sizeOf(net_compat.Address);
+        const recv_len = net_compat.recvfrom(sock, response_buf, 0, &source_addr.any, &source_addr_len) catch |err| switch (err) {
+            error.WouldBlock, error.ConnectionTimedOut => return error.Timeout,
+            else => return err,
+        };
 
-    // Validate source address matches the server we queried (CWE-345)
-    if (!addressMatches(&address.any, &source_addr)) {
-        return error.SourceAddressMismatch;
+        if (addressMatches(&address.any, &source_addr.any) and
+            dns.message.isReplyTo(response_buf[0..recv_len], query_data))
+        {
+            // Resize to actual length
+            return allocator.realloc(response_buf, recv_len);
+        }
+        try discards.increment();
     }
-
-    // Resize to actual length
-    return allocator.realloc(response_buf, recv_len);
 }
 
 /// Validate that two socket addresses match (for response source validation)
@@ -742,6 +707,9 @@ fn sendTcp(allocator: Allocator, address: net_compat.Address, query_data: []cons
         if (n == 0) return error.ConnectionClosed;
         total_read += n;
     }
+
+    // Validate response (SEC-GAP-043: CWE-345)
+    if (!dns.message.isReplyTo(response_buf, query_data)) return error.ResponseMismatch;
 
     return response_buf;
 }

@@ -183,19 +183,9 @@ pub const StubResolver = struct {
         expected_type: Type,
         expected_class: Class,
     ) bool {
-        if (!msg.header.qr) return false;
-        if (msg.header.opcode != .query) return false;
-        if (msg.header.qdcount == 0) return false;
-
-        var q_iter = msg.questions();
-        const q = (q_iter.next() catch null) orelse return false;
-        if (q.qtype != expected_type or q.qclass != expected_class) return false;
-
-        // Zero-allocation name comparison: encode expected name to wire format
-        // on the stack and use Name.eql for case-insensitive comparison.
-        var buf: [name_mod.max_name_length + 1]u8 = undefined;
-        const expected_wire = Name.encodeBuf(expected_name, &buf) catch return false;
-        return q.qname.eql(expected_wire, msg.data, null);
+        var buf: [message_mod.max_query_size]u8 = undefined;
+        const query = message_mod.buildQueryBuf(&buf, msg.header.id, expected_name, expected_type, expected_class, false, false) catch return false;
+        return message_mod.isReplyTo(msg.data, query);
     }
 
     /// Resolve a domain name
@@ -233,7 +223,7 @@ pub const StubResolver = struct {
                     self.allocator.free(response);
                     continue;
                 };
-                if (msg.header.id != id or !responseMatchesQuery(msg, domain, qtype, qclass)) {
+                if (!message_mod.isReplyTo(response, query)) {
                     self.allocator.free(response);
                     continue;
                 }
@@ -255,7 +245,7 @@ pub const StubResolver = struct {
                         self.allocator.free(tcp_response);
                         continue;
                     };
-                    if (tcp_msg.header.id != id or !responseMatchesQuery(tcp_msg, domain, qtype, qclass)) {
+                    if (!message_mod.isReplyTo(tcp_response, query)) {
                         self.allocator.free(tcp_response);
                         continue;
                     }
@@ -294,15 +284,6 @@ pub const StubResolver = struct {
         );
         defer net.close(sock);
 
-        // Set timeout
-        const timeout_sec = self.config.timeout_ms / 1000;
-        const timeout_usec = (self.config.timeout_ms % 1000) * 1000;
-        const timeout = std.os.linux.timeval{
-            .sec = @intCast(timeout_sec),
-            .usec = @intCast(timeout_usec),
-        };
-        try std.posix.setsockopt(sock, std.os.linux.SOL.SOCKET, std.os.linux.SO.RCVTIMEO, std.mem.asBytes(&timeout));
-
         // Send query
         _ = try net.sendto(sock, query, 0, &server.address.any, server.address.getOsSockLen());
 
@@ -310,9 +291,15 @@ pub const StubResolver = struct {
         // SEC-AUDIT-02: Limit discarded packets to prevent CPU pinning from flood attacks.
         var discards = types_mod.SpuriousDiscardCounter{};
         while (true) {
-            if (timeMilli() - start_ms >= self.config.timeout_ms) {
-                return error.Timeout;
-            }
+            // Wait only for what is left of the timeout, so that discarded
+            // datagrams do not extend it.
+            const remaining_ms = @as(i64, self.config.timeout_ms) - (timeMilli() - start_ms);
+            if (remaining_ms <= 0) return error.Timeout;
+            const timeout = std.os.linux.timeval{
+                .sec = @intCast(@divTrunc(remaining_ms, 1000)),
+                .usec = @intCast(@mod(remaining_ms, 1000) * 1000),
+            };
+            try std.posix.setsockopt(sock, std.os.linux.SOL.SOCKET, std.os.linux.SO.RCVTIMEO, std.mem.asBytes(&timeout));
 
             // Receive response (capture source)
             // 4096 bytes matches EDNS default max payload (RFC 6891).
@@ -328,7 +315,10 @@ pub const StubResolver = struct {
                 else => return err,
             };
 
-            if (!net.Address.eql(src_addr, server.address)) {
+            // A datagram that does not answer the query must not end the wait.
+            if (!net.Address.eql(src_addr, server.address) or
+                !message_mod.isReplyTo(buffer[0..recv_len], query))
+            {
                 discards.increment() catch return error.TooManySpuriousPackets;
                 continue;
             }

@@ -12,6 +12,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const channel = @import("channel");
+const message_mod = @import("message");
 
 pub const Channel = channel.Channel;
 pub const ChannelKind = channel.ChannelKind;
@@ -209,6 +210,14 @@ pub const DoQTransport = struct {
         const doq_msg = try prepareDoQMessage(self.allocator, wire_req);
         defer self.allocator.free(doq_msg);
 
+        // A reply that does not belong to the query is a protocol error, which
+        // ends the connection (RFC 9250 Section 4.3.3).
+        var mismatch = false;
+        defer if (mismatch) {
+            backend.close();
+            self.connected = false;
+        };
+
         // Open stream and send
         const stream_id = try backend.openStream(doq_msg);
         defer backend.closeStream(stream_id);
@@ -220,7 +229,11 @@ pub const DoQTransport = struct {
         // Validate framing, size, and message ID == 0 (RFC 9250).
         // GAP-0871: the live query path now applies the same checks as
         // the standalone parseDoQResponse, including the ID check.
+        mismatch = true;
         const msg = try parseDoQResponse(response_with_prefix);
+        // Compare with the query as sent, whose ID is 0 (Section 4.2.1).
+        if (!message_mod.isReplyTo(msg, doq_msg[2..])) return error.ResponseMismatch;
+        mismatch = false;
 
         return try self.allocator.dupe(u8, msg);
     }
