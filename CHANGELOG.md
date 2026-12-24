@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Memory ownership, cleanup and input checks in the resolvers, cache, connection pool, TSIG and zone file parsers. The connection pool now gives each connection to one caller at a time, so `max_connections_per_server` also limits concurrent callers (SONNY-8428).
+- Memory ownership, cleanup and input checks in the resolvers, transports, zone transfer, cache, connection pool, TSIG and zone file parsers. The caches keep at most 100 records per name and type. The connection pool now gives each connection to one caller at a time, so `max_connections_per_server` also limits concurrent callers (SONNY-8428).
 
 ## [0.1.31] - 2026-12-21
 
