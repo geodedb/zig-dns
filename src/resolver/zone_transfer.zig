@@ -259,9 +259,10 @@ fn isContinuation(response: []const u8, query: []const u8) bool {
 }
 
 /// Whether `record` is the SOA of `zone_name`, with or without a trailing dot.
+/// The root zone is "." in both.
 fn isZoneSoa(record: ZoneRecord, zone_name: []const u8) bool {
     return record.rtype == soa_rtype and
-        std.ascii.eqlIgnoreCase(record.name, std.mem.trimEnd(u8, zone_name, "."));
+        std.ascii.eqlIgnoreCase(std.mem.trimEnd(u8, record.name, "."), std.mem.trimEnd(u8, zone_name, "."));
 }
 
 /// RFC 1982 serial-number comparison: returns true iff `a` is greater than `b`
@@ -1752,4 +1753,17 @@ test "SONNY-8428: IXFR accepts only a reply that belongs to the transfer" {
             return error.TestUnexpectedResult;
         } else |err| try std.testing.expect(err == error.ResponseMismatch or err == error.InvalidResponse);
     }
+}
+
+test "SONNY-8428: isZoneSoa compares names without a trailing dot, also for the root zone" {
+    const soa = struct {
+        fn of(name: []const u8) ZoneRecord {
+            return .{ .name = name, .rtype = soa_rtype, .rclass = 1, .ttl = 60, .rdata = "" };
+        }
+    }.of;
+    for ([_][2][]const u8{ .{ ".", "." }, .{ ".", "" }, .{ "example.com", "Example.com." } }) |pair| {
+        try std.testing.expect(isZoneSoa(soa(pair[0]), pair[1]));
+    }
+    try std.testing.expect(!isZoneSoa(soa("."), "example.com"));
+    try std.testing.expect(!isZoneSoa(soa("example.com"), "."));
 }
