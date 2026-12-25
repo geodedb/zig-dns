@@ -26,6 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `doq.parseDoQResponse` returns `error.InvalidResponse` for every length prefix that is longer than the data (SONNY-8428).
 - `DoQTransport` connects again after a failed query and returns responses with the ID of the query. `DoQTransport` and `DoHTransport` close their backend once, whether by `Channel.close` or by `deinit` (SONNY-8428).
 - `ConnectionPool.acquire` removes closed and expired connections before it counts them, `cleanup` leaves connections in use open and `release` closes those that are too old. `ServerKey` compares the host and not only its hash (SONNY-8428).
+- `ZoneTransferClient.ixfr` reads all messages of a response, tells changes from a full zone by the second record, checks the serial in both cases and returns the records of a full zone in the new field `IxfrResult.zone` (release with `IxfrResult.deinit`) (SONNY-8428).
+- Zone transfers write out compressed names in RDATA, and a message with fewer records than announced is `error.InvalidResponse`. New `ResourceRecord.expandRdata` and `Name.expandBuf` (SONNY-8428).
 
 ## [0.1.31] - 2026-12-21
 

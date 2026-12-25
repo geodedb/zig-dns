@@ -720,71 +720,16 @@ fn verifyRsa(
 /// Canonical form of a name (RFC 4034 Section 6.2): uncompressed, lower case.
 /// `message` resolves compression pointers; without it they are an error.
 pub fn canonicalName(buf: *[max_wire_name_len]u8, name: Name, message: ?[]const u8) error{InvalidData}![]const u8 {
-    if (name.compressed and message == null) return error.InvalidData;
-    var labels = Name.LabelIterator.init(name, message);
-    var len: usize = 0;
-    while (labels.next() catch return error.InvalidData) |label| {
-        if (label.len == 0 or label.len > name_module.max_label_length) return error.InvalidData;
-        if (len + 1 + label.len + 1 > buf.len) return error.InvalidData;
-        buf[len] = @intCast(label.len);
-        _ = std.ascii.lowerString(buf[len + 1 ..], label);
-        len += 1 + label.len;
-    }
-    buf[len] = 0;
-    return buf[0 .. len + 1];
-}
-
-/// Where the names are that belong into canonical form: RFC 4034 Section 6.2
-/// as changed by RFC 6840 Section 5.1.
-const RdataNames = struct {
-    /// Bytes before the first name
-    prefix: usize = 0,
-    count: usize = 1,
-    /// Whether other data follows the last name
-    tail: bool = false,
-};
-
-fn rdataNames(rtype: Type) ?RdataNames {
-    return switch (rtype.toInt()) {
-        // NS, MD, MF, CNAME, MB, MG, MR, PTR, DNAME
-        2, 3, 4, 5, 7, 8, 9, 12, 39 => .{},
-        6 => .{ .count = 2, .tail = true }, // SOA
-        14, 17 => .{ .count = 2 }, // MINFO, RP
-        15, 18, 21, 36 => .{ .prefix = 2 }, // MX, AFSDB, RT, KX
-        24, 46 => .{ .prefix = 18, .tail = true }, // SIG, RRSIG
-        26 => .{ .prefix = 2, .count = 2 }, // PX
-        30 => .{ .tail = true }, // NXT
-        33 => .{ .prefix = 6 }, // SRV
-        35 => .{ .prefix = 4 }, // NAPTR, plus three character strings
-        else => null,
-    };
+    const expanded = name.expandBuf(buf, message) catch return error.InvalidData;
+    return std.ascii.lowerString(expanded, expanded);
 }
 
 /// RDATA in canonical form: its names uncompressed and in lower case.
 fn canonicalRdata(arena: std.mem.Allocator, rr: ResourceRecord, message: ?[]const u8) ValidationError![]const u8 {
-    const names = rdataNames(rr.rtype) orelse return rr.rdata;
-    var pos = names.prefix;
-    if (rr.rtype == .naptr) {
-        for (0..3) |_| {
-            if (pos >= rr.rdata.len) return error.InvalidData;
-            pos += 1 + @as(usize, rr.rdata[pos]);
-        }
-    }
-    if (pos > rr.rdata.len) return error.InvalidData;
-
-    const base = if (message) |m| rr.rdataOffset(m, 0) catch return error.InvalidData else 0;
-    const data = (message orelse rr.rdata)[0 .. base + rr.rdata.len];
-    var out: std.ArrayList(u8) = .empty;
-    try out.appendSlice(arena, rr.rdata[0..pos]);
-    for (0..names.count) |_| {
-        const name = Name.parse(data, base + pos) catch return error.InvalidData;
-        var buf: [max_wire_name_len]u8 = undefined;
-        try out.appendSlice(arena, try canonicalName(&buf, name, message));
-        pos += name.wire_length;
-    }
-    if (pos > rr.rdata.len or (pos < rr.rdata.len and !names.tail)) return error.InvalidData;
-    try out.appendSlice(arena, rr.rdata[pos..]);
-    return out.items;
+    return rr.expandRdata(arena, message, .lower) catch |err| switch (err) {
+        error.OutOfMemory => |e| return e,
+        error.InvalidRdata => return error.InvalidData,
+    };
 }
 
 /// Compare two DNS names in canonical order per RFC 4034 Section 6.1.

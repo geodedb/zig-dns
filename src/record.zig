@@ -34,6 +34,35 @@ pub const Name = name_mod.Name;
 pub const Type = types_mod.Type;
 pub const Class = types_mod.Class;
 
+/// Where the names are in the RDATA of the types that may compress them
+/// (RFC 3597 Section 4) or that have a canonical form with lower case names
+/// (RFC 4034 Section 6.2 as changed by RFC 6840 Section 5.1).
+const RdataNames = struct {
+    /// Bytes before the first name
+    prefix: usize = 0,
+    /// Character strings between the prefix and the first name
+    strings: usize = 0,
+    count: usize = 1,
+    /// Whether other data follows the last name
+    tail: bool = false,
+
+    fn of(rtype: Type) ?RdataNames {
+        return switch (rtype.toInt()) {
+            // NS, MD, MF, CNAME, MB, MG, MR, PTR, DNAME
+            2, 3, 4, 5, 7, 8, 9, 12, 39 => .{},
+            6 => .{ .count = 2, .tail = true }, // SOA
+            14, 17 => .{ .count = 2 }, // MINFO, RP
+            15, 18, 21, 36 => .{ .prefix = 2 }, // MX, AFSDB, RT, KX
+            24, 46 => .{ .prefix = 18, .tail = true }, // SIG, RRSIG
+            26 => .{ .prefix = 2, .count = 2 }, // PX
+            30 => .{ .tail = true }, // NXT
+            33 => .{ .prefix = 6 }, // SRV
+            35 => .{ .prefix = 4, .strings = 3 }, // NAPTR
+            else => null,
+        };
+    }
+};
+
 /// DNS Resource Record (RFC 1035 Section 4.1.3)
 ///
 /// **Aliasing invariant:** The `rdata` field is always a sub-slice of the
@@ -125,6 +154,41 @@ pub const ResourceRecord = struct {
             .rdata = rdata,
             .wire_length = rr_name.wire_length + 10 + rdlength,
         };
+    }
+
+    pub const NameCase = enum { keep, lower };
+
+    /// Copy the RDATA with its names written out, so that it can be used
+    /// without the message. For types with no names, or with names that are
+    /// never compressed, this is a plain copy. `full_message` is the message
+    /// of the record; without it a compressed name is an error.
+    /// Caller owns the result.
+    pub fn expandRdata(self: Self, allocator: std.mem.Allocator, full_message: ?[]const u8, case: NameCase) error{ InvalidRdata, OutOfMemory }![]u8 {
+        const names = RdataNames.of(self.rtype) orelse return allocator.dupe(u8, self.rdata);
+        var pos = names.prefix;
+        for (0..names.strings) |_| {
+            if (pos >= self.rdata.len) return error.InvalidRdata;
+            pos += 1 + @as(usize, self.rdata[pos]);
+        }
+        if (pos > self.rdata.len) return error.InvalidRdata;
+
+        const base = if (full_message) |m| self.rdataOffset(m, 0) catch return error.InvalidRdata else 0;
+        if (full_message) |m| if (base + self.rdata.len > m.len) return error.InvalidRdata;
+        const data = (full_message orelse self.rdata)[0 .. base + self.rdata.len];
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        try out.appendSlice(allocator, self.rdata[0..pos]);
+        for (0..names.count) |_| {
+            const name = Name.parse(data, base + pos) catch return error.InvalidRdata;
+            var buf: [name_mod.max_name_length]u8 = undefined;
+            const expanded = name.expandBuf(&buf, full_message) catch return error.InvalidRdata;
+            if (case == .lower) _ = std.ascii.lowerString(expanded, expanded);
+            try out.appendSlice(allocator, expanded);
+            pos += name.wire_length;
+        }
+        if (pos > self.rdata.len or (pos < self.rdata.len and !names.tail)) return error.InvalidRdata;
+        try out.appendSlice(allocator, self.rdata[pos..]);
+        return out.toOwnedSlice(allocator);
     }
 
     /// Get the record name as a string

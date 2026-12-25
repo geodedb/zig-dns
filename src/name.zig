@@ -499,6 +499,23 @@ pub const Name = struct {
         return buf[0..out_pos];
     }
 
+    /// Write the name in wire format without compression, as it was spelled.
+    /// `full_message` resolves compression pointers; without it they are an error.
+    pub fn expandBuf(self: Self, buf: *[max_name_length]u8, full_message: ?[]const u8) error{InvalidName}![]u8 {
+        if (self.compressed and full_message == null) return error.InvalidName;
+        var iter = LabelIterator.init(self, full_message);
+        var len: usize = 0;
+        while (iter.next() catch return error.InvalidName) |label| {
+            if (label.len == 0 or label.len > max_label_length) return error.InvalidName;
+            if (len + 1 + label.len + 1 > buf.len) return error.InvalidName;
+            buf[len] = @intCast(label.len);
+            @memcpy(buf[len + 1 ..][0..label.len], label);
+            len += 1 + label.len;
+        }
+        buf[len] = 0;
+        return buf[0 .. len + 1];
+    }
+
     /// Get the number of labels in the name
     ///
     /// SECURITY: Compression pointer traversal with hop counting and forward

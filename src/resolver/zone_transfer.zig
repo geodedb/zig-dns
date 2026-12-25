@@ -352,8 +352,9 @@ pub const ZoneTransferClient = struct {
         }
     };
 
-    /// Core AXFR receive loop, generic over a message source providing
-    /// `next() ![]u8` (returned buffers are owned by this function).
+    /// Reads the messages of one transfer from a source providing
+    /// `next() ![]u8` (returned buffers are owned by the reader) and checks
+    /// that they belong to it.
     ///
     /// SECURITY (GAP-0868): when a TSIG key is configured, every received
     /// message MUST carry a TSIG RR and verify against the running MAC
@@ -363,6 +364,92 @@ pub const ZoneTransferClient = struct {
     /// as a later signed envelope covers them; requiring a signature on
     /// every envelope is always safe and matches what modern servers
     /// (e.g. BIND) emit.
+    const TransferReader = struct {
+        client: *Self,
+        query: []const u8,
+        start_time: i64,
+        verifier: ?tsig.TsigContext,
+        // Running MAC chain (RFC 8945 Section 5.3.1), seeded by the
+        // request MAC for the first response envelope.
+        prior_mac: [tsig.max_mac_length]u8 = undefined,
+        prior_mac_len: usize = 0,
+        message_count: usize = 0,
+
+        fn init(client: *Self, query: []const u8, request_mac: ?[]const u8, start_time: i64) !TransferReader {
+            var reader = TransferReader{
+                .client = client,
+                .query = query,
+                .start_time = start_time,
+                .verifier = if (client.config.tsig_key != null) try client.makeTsigContext() else null,
+            };
+            if (request_mac) |rm| {
+                // Bounds guard: a request MAC longer than any supported digest
+                // cannot be valid; fail closed instead of overflowing the buffer.
+                if (rm.len > tsig.max_mac_length) return error.TsigVerificationFailed;
+                @memcpy(reader.prior_mac[0..rm.len], rm);
+                reader.prior_mac_len = rm.len;
+            }
+            // A configured key without a request MAC means the query was not
+            // signed; the response chain cannot be verified (fail closed).
+            if (reader.verifier != null and reader.prior_mac_len == 0) {
+                return error.TsigVerificationFailed;
+            }
+            return reader;
+        }
+
+        /// The records of the next message; release them with freeRecords().
+        fn next(self: *TransferReader, source: anytype) ![]ZoneRecord {
+            // SEC-SR-6 / GAP-0869: enforce the transfer-wide deadline and a
+            // configurable message cap so a server that never sends the
+            // closing SOA (e.g. trickling empty ancount=0 messages, which
+            // never trip max_records) cannot hang the loop indefinitely.
+            if (transferDeadlineExceeded(self.start_time, timeMilli(), self.client.config.timeout_ms)) {
+                return error.TransferTimeout;
+            }
+            if (self.message_count >= self.client.config.max_messages) {
+                return error.TooManyMessages;
+            }
+
+            const response = try source.next();
+            defer self.client.allocator.free(response);
+            const first_message = self.message_count == 0;
+            self.message_count += 1;
+
+            // SECURITY (GAP-0868): verify the TSIG chain BEFORE trusting
+            // any record in the message.
+            if (self.verifier) |*ctx| {
+                const prior_mac = self.prior_mac[0..self.prior_mac_len];
+                const vr_or_err = if (first_message)
+                    ctx.verifyResponse(response, prior_mac)
+                else
+                    ctx.verifySubsequent(response, prior_mac);
+                const vr = vr_or_err catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return error.TsigVerificationFailed,
+                };
+                if (!vr.valid) return error.TsigVerificationFailed;
+                @memcpy(self.prior_mac[0..vr.mac_len], vr.macSlice());
+                self.prior_mac_len = vr.mac_len;
+            }
+
+            // RFC 5936 Section 2.2.1: every message has the ID of the query, the
+            // first one also its question. Later ones may leave the question out.
+            if (!message_mod.isReplyTo(response, self.query) and
+                (first_message or !isContinuation(response, self.query))) return error.ResponseMismatch;
+
+            return self.client.parseTransferResponse(response);
+        }
+    };
+
+    fn freeRecords(self: *Self, records: []const ZoneRecord) void {
+        for (records) |record| {
+            self.allocator.free(record.name);
+            self.allocator.free(record.rdata);
+        }
+        self.allocator.free(records);
+    }
+
+    /// Core AXFR receive loop, generic over a message source (see TransferReader).
     fn runAxfrTransfer(
         self: *Self,
         zone_name: []const u8,
@@ -374,94 +461,25 @@ pub const ZoneTransferClient = struct {
         var zone = Zone.init(self.allocator, zone_name);
         errdefer zone.deinit();
 
-        var verifier: ?tsig.TsigContext = if (self.config.tsig_key != null)
-            try self.makeTsigContext()
-        else
-            null;
-
-        // Running MAC chain (RFC 8945 Section 5.3.1), seeded by the
-        // request MAC for the first response envelope.
-        var prior_mac: [tsig.max_mac_length]u8 = undefined;
-        var prior_mac_len: usize = 0;
-        if (request_mac) |rm| {
-            // Bounds guard: a request MAC longer than any supported digest
-            // cannot be valid; fail closed instead of overflowing the buffer.
-            if (rm.len > tsig.max_mac_length) return error.TsigVerificationFailed;
-            @memcpy(prior_mac[0..rm.len], rm);
-            prior_mac_len = rm.len;
-        }
-        // A configured key without a request MAC means the query was not
-        // signed; the response chain cannot be verified (fail closed).
-        if (verifier != null and prior_mac_len == 0) {
-            return error.TsigVerificationFailed;
-        }
-
-        var message_count: usize = 0;
+        var reader = try TransferReader.init(self, query, request_mac, start_time);
         var first_soa_seen = false;
         var second_soa_seen = false;
-        var first_message = true;
 
         while (!second_soa_seen) {
-            // SEC-SR-6 / GAP-0869: enforce the transfer-wide deadline and a
-            // configurable message cap so a server that never sends the
-            // closing SOA (e.g. trickling empty ancount=0 messages, which
-            // never trip max_records) cannot hang the loop indefinitely.
-            // (errdefer above frees the zone on these error returns)
-            if (transferDeadlineExceeded(start_time, timeMilli(), self.config.timeout_ms)) {
-                return error.TransferTimeout;
-            }
-            if (message_count >= self.config.max_messages) {
-                return error.TooManyMessages;
-            }
+            const records = try reader.next(source);
+            // Records are deep-copied into the zone by addRecord
+            defer self.freeRecords(records);
 
-            const response = try source.next();
-            defer self.allocator.free(response);
-            message_count += 1;
-
-            if (message_count > max_transfer_messages) {
+            if (reader.message_count > max_transfer_messages) {
                 zone.deinit();
                 return TransferResult{
                     .success = false,
                     .zone = null,
                     .record_count = 0,
-                    .message_count = message_count,
+                    .message_count = reader.message_count,
                     .duration_ms = @intCast(@max(0, timeMilli() - start_time)),
                     .error_message = "Too many transfer messages",
                 };
-            }
-
-            // SECURITY (GAP-0868): verify the TSIG chain BEFORE trusting
-            // any record in the message.
-            if (verifier) |*ctx| {
-                const vr_or_err = if (first_message)
-                    ctx.verifyResponse(response, prior_mac[0..prior_mac_len])
-                else
-                    ctx.verifySubsequent(response, prior_mac[0..prior_mac_len]);
-                const vr = vr_or_err catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => return error.TsigVerificationFailed,
-                };
-                if (!vr.valid) return error.TsigVerificationFailed;
-                @memcpy(prior_mac[0..vr.mac_len], vr.macSlice());
-                prior_mac_len = vr.mac_len;
-            }
-
-            // RFC 5936 Section 2.2.1: every message has the ID of the query, the
-            // first one also its question. Later ones may leave the question out.
-            if (!message_mod.isReplyTo(response, query) and
-                (first_message or !isContinuation(response, query))) return error.ResponseMismatch;
-            first_message = false;
-
-            // Parse response and extract records.
-            // Records are deep-copied into the zone by addRecord, so the
-            // parsed buffers must be freed here (name + rdata per record).
-            const records = try self.parseTransferResponse(response);
-            defer {
-                for (records) |record| {
-                    self.allocator.free(record.name);
-                    self.allocator.free(record.rdata);
-                }
-                self.allocator.free(records);
             }
 
             for (records) |record| {
@@ -492,7 +510,7 @@ pub const ZoneTransferClient = struct {
                         .success = false,
                         .zone = null,
                         .record_count = count,
-                        .message_count = message_count,
+                        .message_count = reader.message_count,
                         .duration_ms = @intCast(@max(0, timeMilli() - start_time)),
                         .error_message = "Zone too large",
                     };
@@ -504,7 +522,7 @@ pub const ZoneTransferClient = struct {
             .success = true,
             .zone = zone,
             .record_count = zone.recordCount(),
-            .message_count = message_count,
+            .message_count = reader.message_count,
             .duration_ms = @intCast(@max(0, timeMilli() - start_time)),
             .error_message = null,
         };
@@ -561,82 +579,119 @@ pub const ZoneTransferClient = struct {
 
         try self.sendTcpMessage(sock, query.message, deadline);
 
-        // Receive response
-        const response = try self.receiveTcpMessage(sock, deadline);
-        defer self.allocator.free(response);
+        // Receive, verify and parse responses
+        var source = TcpMessageSource{ .client = self, .sock = sock, .deadline = deadline };
+        return self.runIxfrTransfer(zone_name, current_serial, &source, query.message, query.macSlice(), start_time);
+    }
 
-        // SECURITY (GAP-0868): verify the response TSIG against the request
-        // MAC before trusting any record (RFC 8945 Section 5.3).
-        if (self.config.tsig_key != null) {
-            var ctx = try self.makeTsigContext();
-            const request_mac = query.macSlice() orelse return error.TsigVerificationFailed;
-            const vr = ctx.verifyResponse(response, request_mac) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return error.TsigVerificationFailed,
-            };
-            if (!vr.valid) return error.TsigVerificationFailed;
-        }
+    /// Core IXFR receive loop, generic over a message source (see TransferReader).
+    ///
+    /// RFC 1995 Section 4: the response starts with the current SOA of the
+    /// zone. If our version is current, that is all. A SOA with our serial
+    /// after it starts a list of changes; anything else is the full zone. Both
+    /// end with the current SOA again.
+    fn runIxfrTransfer(
+        self: *Self,
+        zone_name: []const u8,
+        current_serial: u32,
+        source: anytype,
+        query: []const u8,
+        request_mac: ?[]const u8,
+        start_time: i64,
+    ) !IxfrResult {
+        var zone = Zone.init(self.allocator, zone_name);
+        defer zone.deinit();
+        var changes = IxfrChanges{ .allocator = self.allocator };
+        defer changes.deinit();
 
-        if (!message_mod.isReplyTo(response, query.message)) return error.ResponseMismatch;
+        var reader = try TransferReader.init(self, query, request_mac, start_time);
+        var state: enum { start, current_soa, full_zone, deletions, additions, end } = .start;
+        // The version the changes read last lead to
+        var version = current_serial;
+        var is_full_zone = false;
+        var record_count: usize = 0;
 
-        // Parse IXFR response
-        // Server may respond with:
-        // 1. Full AXFR if IXFR not supported or serial gap too large
-        // 2. Incremental changes (deletions followed by additions)
-        // 3. Just SOA if we're already up to date
+        while (state != .end) {
+            const records = try reader.next(source);
+            defer self.freeRecords(records);
 
-        // Records are deep-copied into the changeset by parseIxfrChanges,
-        // so the parsed buffers must be freed here (name + rdata per record).
-        const records = try self.parseTransferResponse(response);
-        defer {
             for (records) |record| {
-                self.allocator.free(record.name);
-                self.allocator.free(record.rdata);
+                if (state == .end) break;
+                record_count += 1;
+                if (record_count > self.config.max_records) return error.TooManyRecords;
+
+                if (record.rtype != soa_rtype) {
+                    if (state == .current_soa) {
+                        state = .full_zone;
+                        is_full_zone = true;
+                    }
+                    switch (state) {
+                        .start => return error.InvalidResponse,
+                        .full_zone => try zone.addRecord(record),
+                        .deletions => try changes.delete(record),
+                        .additions => try changes.add(record),
+                        .current_soa, .end => unreachable,
+                    }
+                    continue;
+                }
+
+                if (!isZoneSoa(record, zone_name)) return error.InvalidResponse;
+                const serial = (try self.parseSoaRdata(record.rdata)).serial;
+                switch (state) {
+                    .start => {
+                        // SEC-SR-7: a primary must not roll the zone backwards.
+                        // The serial we have is fine: we are up to date.
+                        if (self.config.verify_serial and serialGreater(current_serial, serial)) {
+                            return error.SerialNotAdvanced;
+                        }
+                        zone.soa = try self.parseSoaRdata(record.rdata);
+                        zone.serial = serial;
+                        try zone.addRecord(record);
+                        state = .current_soa;
+                    },
+                    .current_soa => if (serial == zone.serial) {
+                        // A zone of nothing but the SOA
+                        state = .end;
+                        is_full_zone = true;
+                    } else if (serial == current_serial) {
+                        state = .deletions;
+                    } else return error.InvalidResponse,
+                    .full_zone => {
+                        if (serial != zone.serial) return error.InvalidResponse;
+                        state = .end;
+                    },
+                    .deletions => {
+                        version = serial;
+                        state = .additions;
+                    },
+                    .additions => {
+                        if (serial != version) return error.InvalidResponse;
+                        state = if (version == zone.serial) .end else .deletions;
+                    },
+                    .end => unreachable,
+                }
             }
-            self.allocator.free(records);
+
+            // Only the SOA, and no newer one than ours: there is nothing to come.
+            if (state == .current_soa and !serialGreater(zone.serial, current_serial)) {
+                state = .end;
+            }
         }
 
-        // Every form of the response starts with the SOA of the zone.
-        if (records.len == 0 or !isZoneSoa(records[0], zone_name)) return error.InvalidResponse;
-
-        // Check if server returned AXFR instead of IXFR
-        if (self.isAxfrResponse(records)) {
-            return IxfrResult{
-                .success = true,
-                .is_full_zone = true,
-                .changeset = null,
-                .new_serial = if (records.len > 0 and records[0].rtype == soa_rtype)
-                    self.extractSerial(records[0].rdata)
-                else
-                    current_serial,
-                .duration_ms = @intCast(@max(0, timeMilli() - start_time)),
-            };
-        }
-
-        // Parse incremental changes
-        var changeset = IxfrChangeset.init(self.allocator, current_serial, 0);
-        errdefer changeset.deinit(self.allocator);
-
-        try self.parseIxfrChanges(records, &changeset);
-
-        // SEC-SR-7: reject a serial downgrade. A malicious primary must not be
-        // able to roll the zone backwards via IXFR. Only enforced when the
-        // server actually supplied a new SOA serial; an equal serial (already
-        // up to date) is permitted, only a strictly older serial is rejected.
-        if (self.config.verify_serial and
-            records.len > 0 and records[0].rtype == soa_rtype and
-            serialGreater(current_serial, changeset.new_serial))
-        {
-            return error.SerialNotAdvanced;
-        }
-
-        return IxfrResult{
+        var result = IxfrResult{
             .success = true,
-            .is_full_zone = false,
-            .changeset = changeset,
-            .new_serial = changeset.new_serial,
+            .is_full_zone = is_full_zone,
+            .changeset = null,
+            .new_serial = zone.serial,
             .duration_ms = @intCast(@max(0, timeMilli() - start_time)),
         };
+        if (is_full_zone) {
+            result.zone = zone;
+            zone = Zone.init(self.allocator, zone_name);
+        } else {
+            result.changeset = try changes.toChangeset(current_serial, zone.serial);
+        }
+        return result;
     }
 
     /// A transfer query plus the TSIG MAC needed to verify the response
@@ -860,118 +915,33 @@ pub const ZoneTransferClient = struct {
             offset += 4; // QTYPE + QCLASS
         }
 
-        // Parse answer records.
-        // Bound is `<=` so a final record whose 10-byte fixed header ends
-        // exactly at response.len is still considered (SEC-SR-10); the inner
-        // checks below reject anything genuinely truncated.
-        var count: u16 = 0;
-        while (count < ancount and offset + 10 <= response.len) {
-            // Parse name (allocates name_result.name)
-            const name_result = try self.parseName(response, offset);
-            offset = name_result.new_offset;
-
-            // On truncation we break out and keep what we parsed so far; the
-            // current record's name is not appended, so free it explicitly —
-            // errdefer does not fire on `break` (SEC-SR-9).
-            if (offset + 10 > response.len) {
-                self.allocator.free(name_result.name);
-                break;
-            }
-
-            const rtype = std.mem.readInt(u16, response[offset..][0..2], .big);
-            const rclass = std.mem.readInt(u16, response[offset + 2 ..][0..2], .big);
-            const ttl = std.mem.readInt(u32, response[offset + 4 ..][0..4], .big);
-            const rdlength = std.mem.readInt(u16, response[offset + 8 ..][0..2], .big);
-            offset += 10;
-
-            if (offset + rdlength > response.len) {
-                self.allocator.free(name_result.name);
-                break;
-            }
-
-            // Cover the fallible dupe/append below; on error the name is freed
-            // here and the already-appended records by the function-level errdefer.
-            errdefer self.allocator.free(name_result.name);
-
-            const rdata = try self.allocator.dupe(u8, response[offset .. offset + rdlength]);
+        // Parse answer records. A message with fewer records than it announces
+        // is an error: the transfer would lack them.
+        for (0..ancount) |_| {
+            const rr = message_mod.ResourceRecord.parse(response, offset) catch return error.InvalidResponse;
+            const name = rr.getName(self.allocator, response) catch |err| switch (err) {
+                error.OutOfMemory => |e| return e,
+                else => return error.InvalidResponse,
+            };
+            errdefer self.allocator.free(name);
+            // The message is freed before the records are used
+            const rdata = rr.expandRdata(self.allocator, response, .keep) catch |err| switch (err) {
+                error.OutOfMemory => |e| return e,
+                error.InvalidRdata => return error.InvalidResponse,
+            };
             errdefer self.allocator.free(rdata);
 
             try records.append(self.allocator, .{
-                .name = name_result.name,
-                .rtype = rtype,
-                .rclass = rclass,
-                .ttl = ttl,
+                .name = name,
+                .rtype = rr.rtype.toInt(),
+                .rclass = rr.class.toInt(),
+                .ttl = rr.ttl,
                 .rdata = rdata,
             });
-
-            offset += rdlength;
-            count += 1;
+            offset += rr.wire_length;
         }
 
         return records.toOwnedSlice(self.allocator);
-    }
-
-    const NameResult = struct {
-        name: []const u8,
-        new_offset: usize,
-    };
-
-    /// Maximum compression pointer hops to prevent infinite loops (RFC 1035)
-    const max_compression_hops: u8 = 16;
-    /// Maximum DNS name length per RFC 1035 Section 2.3.4
-    const max_name_length: usize = 255;
-
-    fn parseName(self: *Self, data: []const u8, start_offset: usize) !NameResult {
-        var name: std.ArrayList(u8) = .empty;
-        errdefer name.deinit(self.allocator);
-
-        var offset = start_offset;
-        var followed_pointer = false;
-        var final_offset = start_offset;
-        var pointer_hops: u8 = 0;
-        var total_name_len: usize = 0;
-
-        while (offset < data.len) {
-            const len = data[offset];
-
-            if (len == 0) {
-                if (!followed_pointer) final_offset = offset + 1;
-                break;
-            }
-
-            if (len & 0xC0 == 0xC0) {
-                // Compression pointer - check for loop
-                pointer_hops += 1;
-                if (pointer_hops > max_compression_hops) {
-                    return error.CompressionLoopDetected;
-                }
-                if (offset + 1 >= data.len) return error.InvalidName;
-                const pointer = (@as(u16, len & 0x3F) << 8) | data[offset + 1];
-                if (!followed_pointer) final_offset = offset + 2;
-                followed_pointer = true;
-                offset = pointer;
-                continue;
-            }
-
-            if (offset + 1 + len > data.len) return error.InvalidName;
-
-            // Check max name length (length byte + label)
-            total_name_len += 1 + len;
-            if (total_name_len > max_name_length) {
-                return error.NameTooLong;
-            }
-
-            if (name.items.len > 0) {
-                try name.append(self.allocator, '.');
-            }
-            try name.appendSlice(self.allocator, data[offset + 1 .. offset + 1 + len]);
-            offset += 1 + len;
-        }
-
-        return NameResult{
-            .name = try name.toOwnedSlice(self.allocator),
-            .new_offset = final_offset,
-        };
     }
 
     fn parseSoaRdata(self: *Self, rdata: []const u8) !SoaRecord {
@@ -1017,69 +987,77 @@ pub const ZoneTransferClient = struct {
             .minimum = std.mem.readInt(u32, rdata[offset + 16 ..][0..4], .big),
         };
     }
+};
 
-    fn extractSerial(self: *Self, rdata: []const u8) u32 {
-        // Delegate to parseSoaRdata to avoid duplicating name-skipping logic
-        const soa = self.parseSoaRdata(rdata) catch return 0;
-        return soa.serial;
+/// Collects the changes of an IXFR. The versions in between are left out: a
+/// record that one step adds and a later one deletes is not in the result, so
+/// the caller can delete first and then add.
+const IxfrChanges = struct {
+    allocator: std.mem.Allocator,
+    deletions: std.ArrayList(ZoneRecord) = .empty,
+    additions: std.ArrayHashMapUnmanaged(ZoneRecord, void, SameRecord, true) = .empty,
+
+    /// Records are the same if owner, type, class and data are.
+    const SameRecord = struct {
+        pub fn hash(_: SameRecord, record: ZoneRecord) u32 {
+            // fips-exempt: non-security — hashmap key, not a crypto op
+            var hasher = std.hash.Wyhash.init(0);
+            for (record.name) |c| hasher.update(&.{std.ascii.toLower(c)});
+            hasher.update(std.mem.asBytes(&record.rtype));
+            hasher.update(record.rdata);
+            return @truncate(hasher.final());
+        }
+
+        pub fn eql(_: SameRecord, a: ZoneRecord, b: ZoneRecord, _: usize) bool {
+            return a.rtype == b.rtype and a.rclass == b.rclass and
+                std.ascii.eqlIgnoreCase(a.name, b.name) and std.mem.eql(u8, a.rdata, b.rdata);
+        }
+    };
+
+    fn deinit(self: *IxfrChanges) void {
+        for (self.deletions.items) |record| self.free(record);
+        self.deletions.deinit(self.allocator);
+        for (self.additions.keys()) |record| self.free(record);
+        self.additions.deinit(self.allocator);
     }
 
-    fn isAxfrResponse(_: *Self, records: []const ZoneRecord) bool {
-        // AXFR response has more than 2 SOA records or many records
-        // IXFR has exactly 2 SOA records per changeset
-        var soa_count: usize = 0;
-        for (records) |r| {
-            if (r.rtype == soa_rtype) soa_count += 1;
-        }
-        // If we see many records and SOAs at start/end, it's likely AXFR
-        return records.len > 10 and soa_count >= 2;
+    fn free(self: *IxfrChanges, record: ZoneRecord) void {
+        self.allocator.free(record.name);
+        self.allocator.free(record.rdata);
     }
 
-    fn parseIxfrChanges(self: *Self, records: []const ZoneRecord, changeset: *IxfrChangeset) !void {
-        // IXFR format: SOA(new) [SOA(old) deletions SOA(new) additions]* SOA(new)
-        // Each deletion/addition block is bounded by SOA records
+    fn copy(self: *IxfrChanges, record: ZoneRecord) !ZoneRecord {
+        var result = record;
+        result.name = try self.allocator.dupe(u8, record.name);
+        errdefer self.allocator.free(result.name);
+        result.rdata = try self.allocator.dupe(u8, record.rdata);
+        return result;
+    }
 
-        if (records.len == 0) return;
+    fn delete(self: *IxfrChanges, record: ZoneRecord) !void {
+        if (self.additions.fetchSwapRemove(record)) |added| return self.free(added.key);
+        const own = try self.copy(record);
+        errdefer self.free(own);
+        try self.deletions.append(self.allocator, own);
+    }
 
-        // First SOA is the new serial
-        if (records[0].rtype == soa_rtype) {
-            changeset.new_serial = self.extractSerial(records[0].rdata);
+    fn add(self: *IxfrChanges, record: ZoneRecord) !void {
+        const own = try self.copy(record);
+        errdefer self.free(own);
+        const entry = try self.additions.getOrPut(self.allocator, own);
+        if (entry.found_existing) {
+            self.free(own);
+            entry.key_ptr.ttl = record.ttl;
         }
+    }
 
-        var in_deletion = false;
-        var i: usize = 1;
-
-        while (i < records.len) {
-            const record = records[i];
-
-            if (record.rtype == soa_rtype) {
-                // SOA toggles between deletion and addition mode
-                in_deletion = !in_deletion;
-                i += 1;
-                continue;
-            }
-
-            const name_copy = try self.allocator.dupe(u8, record.name);
-            errdefer self.allocator.free(name_copy);
-            const rdata_copy = try self.allocator.dupe(u8, record.rdata);
-            errdefer self.allocator.free(rdata_copy);
-
-            const record_copy = ZoneRecord{
-                .name = name_copy,
-                .rtype = record.rtype,
-                .rclass = record.rclass,
-                .ttl = record.ttl,
-                .rdata = rdata_copy,
-            };
-
-            if (in_deletion) {
-                try changeset.deletions.append(self.allocator, record_copy);
-            } else {
-                try changeset.additions.append(self.allocator, record_copy);
-            }
-
-            i += 1;
-        }
+    fn toChangeset(self: *IxfrChanges, old_serial: u32, new_serial: u32) !IxfrChangeset {
+        var changeset = IxfrChangeset.init(self.allocator, old_serial, new_serial);
+        try changeset.additions.appendSlice(self.allocator, self.additions.keys());
+        self.additions.clearRetainingCapacity();
+        changeset.deletions = self.deletions;
+        self.deletions = .empty;
+        return changeset;
     }
 };
 
@@ -1094,6 +1072,15 @@ pub const IxfrResult = struct {
     new_serial: u32,
     /// Transfer duration in milliseconds
     duration_ms: u64,
+    /// All records of the zone (if full zone)
+    zone: ?Zone = null,
+
+    pub fn deinit(self: *IxfrResult, allocator: std.mem.Allocator) void {
+        if (self.changeset) |*changeset| changeset.deinit(allocator);
+        if (self.zone) |*zone| zone.deinit();
+        self.changeset = null;
+        self.zone = null;
+    }
 };
 
 // ============================================================================
@@ -1315,14 +1302,11 @@ test "SEC-SR-9: parseTransferResponse does not leak record name on truncation" {
     // A parseable 12-byte name (label "aaaaaaaaaa" + root)...
     const name = [_]u8{ 10, 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 0 };
     // ...followed by fewer than 10 bytes, so the RR header is truncated and
-    // the answer loop breaks after parseName has already allocated the name.
+    // parsing stops after the name.
     const response = header ++ name ++ [_]u8{ 0xAA, 0xBB };
 
-    const records = try client.parseTransferResponse(&response);
-    defer allocator.free(records);
-    // No records survive truncation; the testing allocator fails the test if
-    // the in-progress name allocation leaked.
-    try std.testing.expectEqual(@as(usize, 0), records.len);
+    // The testing allocator fails the test if something leaked.
+    try std.testing.expectError(error.InvalidResponse, client.parseTransferResponse(&response));
 }
 
 test "SEC-SCAN-12: encodeName rejects labels > 63 bytes" {
@@ -1769,4 +1753,122 @@ test "SONNY-8428: isZoneSoa compares names without a trailing dot, also for the 
     }
     try std.testing.expect(!isZoneSoa(soa("."), "example.com"));
     try std.testing.expect(!isZoneSoa(soa("example.com"), "."));
+}
+
+fn testSoaRecord(comptime serial: u32) []const u8 {
+    return comptime test_owner ++ "\x00\x06\x00\x01\x00\x00\x00\x3c\x00\x16" ++ &testSoaRdata(serial);
+}
+
+/// The outcome of an IXFR from serial 7, without the records.
+const TestIxfrOutcome = struct { full: bool, serial: u32, zone: usize = 0, deleted: usize = 0, added: usize = 0 };
+
+fn testIxfrOutcome(replies: []const TestReply) !TestIxfrOutcome {
+    var result = try testIxfr(replies);
+    defer result.deinit(std.testing.allocator);
+    try std.testing.expect(result.success);
+    try std.testing.expect(result.is_full_zone == (result.zone != null) and result.is_full_zone == (result.changeset == null));
+    return .{
+        .full = result.is_full_zone,
+        .serial = result.new_serial,
+        .zone = if (result.zone) |zone| zone.recordCount() else 0,
+        .deleted = if (result.changeset) |changeset| changeset.deletions.items.len else 0,
+        .added = if (result.changeset) |changeset| changeset.additions.items.len else 0,
+    };
+}
+
+test "SONNY-8428: IXFR reads the whole response and tells its forms apart" {
+    const a = test_owner ++ test_a;
+    const b, const c, const d = .{ a[0 .. a.len - 1] ++ "\x02", a[0 .. a.len - 1] ++ "\x03", a[0 .. a.len - 1] ++ "\x04" };
+    const soa5 = comptime testSoaRecord(5);
+    const soa7 = comptime testSoaRecord(7);
+    const soa8 = comptime testSoaRecord(8);
+    const soa9 = comptime testSoaRecord(9);
+
+    // Changes in one step and in two, over several messages
+    try std.testing.expectEqual(TestIxfrOutcome{ .full = false, .serial = 9, .deleted = 1, .added = 2 }, try testIxfrOutcome(&.{
+        .{ .ancount = 3, .records = soa9 ++ soa7 ++ a },
+        .{ .ancount = 4, .records = soa9 ++ b ++ c ++ soa9 },
+    }));
+    try std.testing.expectEqual(TestIxfrOutcome{ .full = false, .serial = 9, .deleted = 2, .added = 2 }, try testIxfrOutcome(&.{
+        .{ .ancount = 1, .records = soa9 },
+        // c is there only in the version in between.
+        .{ .ancount = 8, .records = soa7 ++ a ++ b ++ soa8 ++ c ++ d ++ soa8 ++ c },
+        .{ .question = false, .ancount = 3, .records = soa9 ++ a ++ soa9 },
+    }));
+    // Many changes are still changes, and a small zone is a zone.
+    try std.testing.expectEqual(TestIxfrOutcome{ .full = false, .serial = 9, .deleted = 10, .added = 1 }, try testIxfrOutcome(&.{
+        .{ .ancount = 15, .records = soa9 ++ soa7 ++ a ** 10 ++ soa9 ++ a ++ soa9 },
+    }));
+    try std.testing.expectEqual(TestIxfrOutcome{ .full = true, .serial = 9, .zone = 2 }, try testIxfrOutcome(&.{
+        .{ .ancount = 3, .records = soa9 ++ a ++ soa9 },
+    }));
+    try std.testing.expectEqual(TestIxfrOutcome{ .full = true, .serial = 9, .zone = 1 }, try testIxfrOutcome(&.{
+        .{ .ancount = 2, .records = soa9 ++ soa9 },
+    }));
+    try std.testing.expectEqual(TestIxfrOutcome{ .full = false, .serial = 7 }, try testIxfrOutcome(&.{
+        .{ .ancount = 1, .records = soa7 },
+    }));
+
+    for ([_]struct { anyerror, []const TestReply }{
+        // An older zone, whatever the form and size of the reply
+        .{ error.SerialNotAdvanced, &.{.{ .ancount = 14, .records = soa5 ++ a ** 12 ++ soa5 }} },
+        .{ error.SerialNotAdvanced, &.{.{ .ancount = 1, .records = soa5 }} },
+        // Changes to another version than ours, and versions without connection
+        .{ error.InvalidResponse, &.{.{ .ancount = 4, .records = soa9 ++ soa8 ++ soa9 ++ soa9 }} },
+        .{ error.InvalidResponse, &.{.{ .ancount = 6, .records = soa9 ++ soa7 ++ soa8 ++ soa7 ++ soa9 ++ soa9 }} },
+        // The end is missing
+        .{ error.ConnectionClosed, &.{.{ .ancount = 3, .records = soa9 ++ soa7 ++ a }} },
+        .{ error.ConnectionClosed, &.{.{ .ancount = 2, .records = soa9 ++ a }} },
+    }) |case| {
+        const expected, const replies = case;
+        try std.testing.expectError(expected, testIxfrOutcome(replies));
+    }
+}
+
+test "SONNY-8428: IXFR verifies the signature of every message" {
+    const allocator = std.testing.allocator;
+    var client = ZoneTransferClient.init(allocator, .{ .tsig_key = testTransferKey() });
+    const query = try client.signQueryIfConfigured(try client.buildIxfrQuery("example.com", 7));
+    defer allocator.free(query.message);
+
+    // SOA and address, then address and SOA; the question is in the first only.
+    const id = query.message[0..2];
+    const a = test_owner ++ test_a;
+    const first = try std.mem.concat(allocator, u8, &.{ id, "\x84\x00\x00\x01\x00\x02\x00\x00\x00\x00", query.message[12..29], testSoaRecord(9), a });
+    defer allocator.free(first);
+    const second = try std.mem.concat(allocator, u8, &.{ id, "\x84\x00\x00\x00\x00\x02\x00\x00\x00\x00", a, testSoaRecord(9) });
+    defer allocator.free(second);
+
+    var server_ctx = testServerTsigContext(allocator);
+    const signed_first = try server_ctx.signResponse(first, query.macSlice().?);
+    defer allocator.free(signed_first.message);
+    const signed_second = try server_ctx.signSubsequent(second, signed_first.macSlice());
+    defer allocator.free(signed_second.message);
+
+    var good = MockMessageSource{ .allocator = allocator, .messages = &.{ signed_first.message, signed_second.message } };
+    var result = try client.runIxfrTransfer("example.com", 7, &good, query.message, query.macSlice(), timeMilli());
+    defer result.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 3), result.zone.?.recordCount());
+
+    var bad = MockMessageSource{ .allocator = allocator, .messages = &.{ signed_first.message, second } };
+    try std.testing.expectError(error.TsigVerificationFailed, client.runIxfrTransfer("example.com", 7, &bad, query.message, query.macSlice(), timeMilli()));
+}
+
+test "SONNY-8428: transferred records are complete and need no message" {
+    const allocator = std.testing.allocator;
+    var client = ZoneTransferClient.init(allocator, test_client_config);
+
+    // MX record: the owner and the exchange "mail" point into the message.
+    const message = "\x00\x00\x84\x00\x00\x01\x00\x01\x00\x00\x00\x00" ++ "\x07Example\x03com\x00\x00\xfc\x00\x01" ++
+        "\xc0\x0c\x00\x0f\x00\x01\x00\x00\x00\x3c\x00\x09\x00\x0a\x04mail\xc0\x0c";
+    {
+        const records = try client.parseTransferResponse(message);
+        defer client.freeRecords(records);
+        try std.testing.expectEqual(@as(usize, 1), records.len);
+        try std.testing.expectEqualStrings("\x00\x0a\x04mail\x07Example\x03com\x00", records[0].rdata);
+    }
+    // Cut off anywhere in the record, or without it
+    for (29..message.len) |len| {
+        try std.testing.expectError(error.InvalidResponse, client.parseTransferResponse(message[0..len]));
+    }
 }
