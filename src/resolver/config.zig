@@ -119,6 +119,8 @@ pub const Config = struct {
     file_path: ?[]const u8,
     /// Last load time
     last_load_time: i64,
+    /// Text of the files loaded, which the names and values point to
+    file_texts: std.ArrayList([]const u8) = .empty,
 
     const Self = @This();
 
@@ -138,15 +140,17 @@ pub const Config = struct {
             section.deinit();
         }
         self.sections.deinit();
+        for (self.file_texts.items) |text| self.allocator.free(text);
+        self.file_texts.deinit(self.allocator);
     }
 
-    /// Load configuration from INI-style file
+    /// Load configuration from INI-style file. `path` must stay valid as long
+    /// as this Config, which keeps the text of every file it loaded.
     pub fn loadFile(self: *Self, path: []const u8) !void {
-        const file = try std.fs.cwd().openFile(path, .{});
-        defer file.close();
-
-        const content = try file.readToEndAlloc(self.allocator, 1024 * 1024);
-        defer self.allocator.free(content);
+        const io = std.Io.Threaded.global_single_threaded.io();
+        try self.file_texts.ensureUnusedCapacity(self.allocator, 1);
+        const content = try std.Io.Dir.cwd().readFileAlloc(io, path, self.allocator, .limited(1024 * 1024));
+        self.file_texts.appendAssumeCapacity(content);
 
         try self.parseIni(content);
 
@@ -154,7 +158,8 @@ pub const Config = struct {
         self.last_load_time = timeMilli();
     }
 
-    /// Load configuration from string
+    /// Load configuration from string, which must stay valid as long as this
+    /// Config.
     pub fn loadString(self: *Self, content: []const u8) !void {
         try self.parseIni(content);
         self.last_load_time = timeMilli();
@@ -308,9 +313,9 @@ pub const Config = struct {
     /// Check if configuration has changed (for hot-reload)
     pub fn hasChanged(self: *Self) bool {
         if (self.file_path) |path| {
-            const stat = std.fs.cwd().statFile(path) catch return false;
-            const mtime = @divFloor(stat.mtime, std.time.ns_per_ms);
-            return mtime > self.last_load_time;
+            const io = std.Io.Threaded.global_single_threaded.io();
+            const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch return false;
+            return stat.mtime.toMilliseconds() > self.last_load_time;
         }
         return false;
     }
@@ -602,4 +607,32 @@ test "clampToUnsigned boundary values" {
     try std.testing.expectEqual(@as(u32, 0), clampToUnsigned(u32, -1));
     try std.testing.expectEqual(@as(u32, 4294967295), clampToUnsigned(u32, 4294967296));
     try std.testing.expectEqual(@as(u32, 86400), clampToUnsigned(u32, 86400));
+}
+
+test "SONNY-8428: loadFile keeps the text that the values point to" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/dns.conf", .{tmp.sub_path});
+    defer allocator.free(path);
+
+    var config = Config.init(allocator);
+    defer config.deinit();
+    try std.testing.expectError(error.FileNotFound, config.loadFile(path));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "dns.conf", .data = "[logging]\nlevel = debug\n[dns]\nport = 5353\n" });
+    try config.loadFile(path);
+    try std.testing.expectEqualStrings("debug", config.getString("logging", "level", ""));
+    try std.testing.expectEqual(@as(i64, 5353), config.getInt("dns", "port", 0));
+
+    // Loaded again, the values change; the others stay.
+    try tmp.dir.writeFile(io, .{ .sub_path = "dns.conf", .data = "[logging]\nlevel = warn\n" });
+    config.last_load_time = 0;
+    try std.testing.expect(config.hasChanged());
+    try config.loadFile(path);
+    try std.testing.expectEqualStrings("warn", config.getString("logging", "level", ""));
+    try std.testing.expectEqual(@as(i64, 5353), config.getInt("dns", "port", 0));
+    config.last_load_time = std.math.maxInt(i64);
+    try std.testing.expect(!config.hasChanged());
 }
