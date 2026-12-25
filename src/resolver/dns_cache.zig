@@ -225,7 +225,7 @@ pub const DnsCache = struct {
     /// Cache an NXDOMAIN response from a raw DNS message (RFC 2308)
     /// Extracts SOA minimum field automatically
     pub fn putNxdomainFromResponse(self: *Self, name: []const u8, qtype: Type, qclass: Class, response: []const u8) !void {
-        const soa_data = self.extractSoaFromResponse(response);
+        const soa_data = self.extractSoaFor(name, response);
         defer if (soa_data) |soa| self.allocator.free(soa.zone);
 
         const ttl = if (soa_data) |soa|
@@ -235,18 +235,18 @@ pub const DnsCache = struct {
 
         if (ttl == 0) return;
 
-        // For zone-level caching, also cache at the zone level
-        if (self.options.zone_nxdomain) {
-            if (soa_data) |soa| {
-                // PF-NEW-15: Use stack buffer for zone key.
-                var zone_key_buf: [max_key_len]u8 = undefined;
-                if (self.makeNxdomainZoneKeyBuf(soa.zone, &zone_key_buf)) |zone_key| {
-                    try self.putNxdomainZoneEntry(zone_key, soa.zone, ttl);
-                } else {
-                    const heap_zone_key = try self.makeNxdomainZoneKey(soa.zone);
-                    defer self.allocator.free(heap_zone_key);
-                    try self.putNxdomainZoneEntry(heap_zone_key, soa.zone, ttl);
-                }
+        // Nothing exists below a name that does not exist (RFC 8020). If the
+        // response has an answer, it is an alias and its target was denied.
+        const answered = if (Message.parse(response)) |msg| msg.header.ancount > 0 else |_| true;
+        if (self.options.zone_nxdomain and soa_data != null and !answered) {
+            // PF-NEW-15: Use stack buffer for zone key.
+            var zone_key_buf: [max_key_len]u8 = undefined;
+            if (self.makeNxdomainZoneKeyBuf(name, &zone_key_buf)) |zone_key| {
+                try self.putNxdomainZoneEntry(zone_key, name, ttl);
+            } else {
+                const heap_zone_key = try self.makeNxdomainZoneKey(name);
+                defer self.allocator.free(heap_zone_key);
+                try self.putNxdomainZoneEntry(heap_zone_key, name, ttl);
             }
         }
 
@@ -295,7 +295,7 @@ pub const DnsCache = struct {
     /// Cache a NODATA response from a raw DNS message (RFC 2308)
     /// Extracts SOA minimum field automatically
     pub fn putNodataFromResponse(self: *Self, name: []const u8, qtype: Type, qclass: Class, response: []const u8) !void {
-        const soa_data = self.extractSoaFromResponse(response);
+        const soa_data = self.extractSoaFor(name, response);
         defer if (soa_data) |soa| self.allocator.free(soa.zone);
 
         const ttl = if (soa_data) |soa|
@@ -321,6 +321,14 @@ pub const DnsCache = struct {
             defer self.allocator.free(heap_key);
             try self.entries.put(heap_key, entry);
         }
+    }
+
+    /// The SOA of the response, if it is of a zone that can hold `name`.
+    fn extractSoaFor(self: *Self, name: []const u8, response: []const u8) ?SoaCacheData {
+        const soa = self.extractSoaFromResponse(response) orelse return null;
+        if (cache_protection.checkBailiwick(name, soa.zone) == .in_bailiwick) return soa;
+        self.allocator.free(soa.zone);
+        return null;
     }
 
     /// Extract SOA record data from a DNS response (RFC 2308)
@@ -410,13 +418,16 @@ pub const DnsCache = struct {
     }
 
     fn makeNxdomainZoneKey(self: *Self, zone: []const u8) ![]u8 {
-        return std.fmt.allocPrint(self.allocator, "NXZONE:{s}", .{zone});
+        const key = try std.fmt.allocPrint(self.allocator, "NXZONE:{s}", .{std.mem.trimEnd(u8, zone, ".")});
+        return std.ascii.lowerString(key, key);
     }
 
-    /// Format an NXDOMAIN zone key into a caller-owned stack buffer.
+    /// Format an NXDOMAIN zone key into a caller-owned stack buffer: the name
+    /// in lower case without trailing dot.
     /// Returns null if the formatted key exceeds the buffer.
     fn makeNxdomainZoneKeyBuf(_: *Self, zone: []const u8, buf: []u8) ?[]const u8 {
-        return std.fmt.bufPrint(buf, "NXZONE:{s}", .{zone}) catch null;
+        const key = std.fmt.bufPrint(buf, "NXZONE:{s}", .{std.mem.trimEnd(u8, zone, ".")}) catch return null;
+        return std.ascii.lowerString(key, key);
     }
 
     pub fn clear(self: *Self) void {
@@ -531,6 +542,8 @@ pub const DnsCache = struct {
                 while (existing.next()) |segment| {
                     if (new.refusedBy(segment)) return;
                 }
+                // The set is complete only as long as all its records are valid
+                const rrset_ttl = @min(handle.value.original_ttl, ttl);
                 const old_cap = @max(handle.value.rdata_capacity, old.len);
                 const seg_len = 2 + rdata.len;
                 const needed = old.len + seg_len;
@@ -544,7 +557,7 @@ pub const DnsCache = struct {
                     std.mem.writeInt(u16, buf[old.len..][0..2], @intCast(rdata.len), .big);
                     @memcpy(buf[old.len + 2 ..][0..rdata.len], rdata);
                     handle.node_ptr.value.rdata = buf[0..needed];
-                    handle.node_ptr.value.original_ttl = ttl;
+                    handle.node_ptr.value.original_ttl = rrset_ttl;
                     return;
                 }
 
@@ -563,7 +576,7 @@ pub const DnsCache = struct {
                     .rdata = buf[0..needed],
                     .rdata_capacity = new_cap,
                     .cached_at = handle.value.cached_at,
-                    .original_ttl = ttl,
+                    .original_ttl = rrset_ttl,
                 });
                 return;
             }
@@ -1067,4 +1080,48 @@ test "SONNY-8428: putRecord limits the records per name and type" {
         try std.testing.expectEqualSlices(u8, &[_]u8{ 192, 0, 2, count }, rdata);
     }
     try std.testing.expectEqual(@as(u8, 100), count);
+}
+
+/// NXDOMAIN reply with the SOA of `zone` and optionally an alias as answer.
+fn testNxdomainReply(comptime zone: []const u8, comptime alias: bool) []const u8 {
+    return "\x00\x01\x84\x03\x00\x00\x00" ++ (if (alias) "\x01" else "\x00") ++ "\x00\x01\x00\x00" ++
+        (if (alias) "\x03www\x07missing\x03com\x00\x00\x05\x00\x01\x00\x00\x00\x3c\x00\x01\x00" else "") ++
+        zone ++ "\x00\x06\x00\x01\x00\x00\x00\x3c\x00\x16\x00\x00" ++ "\x00\x00\x00\x3c" ** 5;
+}
+
+test "SONNY-8428: a denied name covers the names below it, not its zone" {
+    var mock_clock = clock_mod.MockClock.init();
+    const cases = [_]struct { []const u8, bool }{
+        .{ testNxdomainReply("\x03COM\x00", false), true },
+        .{ testNxdomainReply("\x00", false), true },
+        // SOA of a zone that does not hold the name
+        .{ testNxdomainReply("\x03net\x00", false), false },
+        .{ testNxdomainReply("\x02om\x00", false), false },
+        // The name is an alias, so it exists: the target is denied
+        .{ testNxdomainReply("\x03com\x00", true), false },
+    };
+    for (cases) |case| {
+        const reply, const below = case;
+        var cache = DnsCache.init(std.testing.allocator, .{}, mock_clock.clock());
+        defer cache.deinit();
+        try cache.putNxdomainFromResponse("www.Missing.com.", .a, .in, reply);
+
+        try std.testing.expectEqual(EntryType.nxdomain, cache.get("www.missing.com.", .a, .in).?.entry_type);
+        for ([_][]const u8{ "a.www.missing.com", "b.a.WWW.missing.com." }) |name| {
+            try std.testing.expectEqual(below, cache.isUnderNxdomainZone(name));
+        }
+        for ([_][]const u8{ "missing.com.", "other.com.", "com.", "com", "example.net", "wwww.missing.com" }) |name| {
+            try std.testing.expect(!cache.isUnderNxdomainZone(name));
+        }
+    }
+}
+
+test "SONNY-8428: an RRset is cached as long as its shortest TTL" {
+    var mock_clock = clock_mod.MockClock.init();
+    var cache = DnsCache.init(std.testing.allocator, .{}, mock_clock.clock());
+    defer cache.deinit();
+    for ([_]u32{ 300, 60, 600, 600 }, 1..) |ttl, i| {
+        try cache.putRecord("example.com.", .a, .in, &.{ 192, 0, 2, @intCast(i) }, ttl);
+    }
+    try std.testing.expectEqual(@as(u32, 60), cache.get("example.com.", .a, .in).?.original_ttl);
 }
