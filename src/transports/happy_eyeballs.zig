@@ -169,8 +169,13 @@ pub const HappyEyeballs = struct {
 
         // Main connection loop
         while (winner == null and (next_attempt_index < sorted.len or attempts.items.len > 0)) {
-            // Start a new attempt if we haven't started all addresses
-            if (next_attempt_index < sorted.len and attempts.items.len < self.config.max_parallel_attempts) {
+            // Start a new attempt if we haven't started all addresses. Failed
+            // attempts stay in the list but are no longer under way.
+            var connecting: usize = 0;
+            for (attempts.items) |attempt| {
+                if (attempt.state == .connecting) connecting += 1;
+            }
+            if (next_attempt_index < sorted.len and connecting < self.config.max_parallel_attempts) {
                 const addr = sorted[next_attempt_index];
                 const fd = self.startConnection(addr) catch {
                     next_attempt_index += 1;
@@ -660,4 +665,26 @@ test "QA-AUDIT-04: updateFamilyCache OOM does not propagate from connect" {
     // error exists so the test is meaningful.
     const result = he.updateFamilyCache(42, AF_INET6);
     try std.testing.expectError(error.OutOfMemory, result);
+}
+
+test "SONNY-8428: failed attempts make room for the next address" {
+    const loopback = try net.Address.parseIp4("127.0.0.1", 0);
+    var addresses: [5]net.Address = undefined;
+    var sockets: [5]std.posix.fd_t = undefined;
+    for (&addresses, &sockets) |*address, *sock| {
+        sock.* = try net.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, std.os.linux.IPPROTO.TCP);
+        try net.bind(sock.*, &loopback.any, loopback.getOsSockLen());
+        address.* = loopback;
+        var len = loopback.getOsSockLen();
+        try std.testing.expectEqual(.SUCCESS, std.posix.errno(std.os.linux.getsockname(sock.*, &address.any, &len)));
+    }
+    defer for (sockets) |sock| net.close(sock);
+    // Bound, but only the last one listens.
+    try std.testing.expectEqual(.SUCCESS, std.posix.errno(std.os.linux.listen(sockets[4], 1)));
+
+    var racer = HappyEyeballs.init(std.testing.allocator, .{ .connection_attempt_delay_ms = 10, .connection_timeout_ms = 5000, .enable_family_cache = false });
+    defer racer.deinit();
+    const result = try racer.connect(&addresses, "localhost");
+    defer net.close(result.fd);
+    try std.testing.expectEqual(addresses[4].getPort(), result.address.getPort());
 }
