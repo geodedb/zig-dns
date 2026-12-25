@@ -18,7 +18,8 @@ against the freshly committed fixes:
   imported `parallel` but the module was not wired into their standalone module/test
   artifacts -- same dormant-compile class, masked because the functions are unreferenced.
   Fixed: wired `parallel` into all three modules + test artifacts and added a
-  force-reference test per wrapper (commit `0de1b83`). Security + perf reviewers
+  force-reference test per wrapper (commit `0de1b83`). Only `parseRecordsParallel` is
+  left; the other two were removed later (SONNY-8428). Security + perf reviewers
   CONVERGED (no new findings) on the same iteration.
 - **Iteration 4 (convergence check on `0de1b83`)**: security **CONVERGED**, perf
   **CONVERGED**. Quality surfaced **Q-NEW-2** -- `src/observability_init.zig`
@@ -75,7 +76,7 @@ issues (#206-#224) were not duplicated.
 | DC-01 | Low | 24 | tests | rpz/config/convenience/cache_prefetch exported but untested via public API | [#272](https://gitlab.com/devnw/zig/dns/-/issues/272) | QS-NEW-03, #263 | Open |
 | DOC-3 | Low | 24 | docs | lib.zig:23 quick-start omits try + defer deinit -- won't compile / leaks | [#274](https://gitlab.com/devnw/zig/dns/-/issues/274) | #271 | Open |
 | TEST-4 | Low | 16 | tests | DoQ mock failures swallowed via catch return (accept.zig:289, doq.zig:660) | [#267](https://gitlab.com/devnw/zig/dns/-/issues/267) | #261 | Open |
-| DC-02 | Low | 16 | tests | parallelValidateSignatures wrapper has no dedicated test coverage | [#273](https://gitlab.com/devnw/zig/dns/-/issues/273) | #264, #220 | Open |
+| DC-02 | Low | 16 | tests | parallelValidateSignatures wrapper has no dedicated test coverage | [#273](https://gitlab.com/devnw/zig/dns/-/issues/273) | #264, #220 | Closed (wrapper removed, SONNY-8428) |
 | DOC-5 | Low | 16 | docs | Security contact mismatch (<security@codepros.dev> vs <security@devnw.com>) | [#275](https://gitlab.com/devnw/zig/dns/-/issues/275) | -- | Open |
 | DOC-7 | Low | 16 | docs | convenience.zig + dnssec.zig module docs overstate capability | [#276](https://gitlab.com/devnw/zig/dns/-/issues/276) | #263, #255, #256 | Open |
 | MNT-10 | Low | 12 | cleanup | Stale -Dwith_otel comments in lib/client/stub/recursive | [#278](https://gitlab.com/devnw/zig/dns/-/issues/278) | #210, #226, #206 | Open |

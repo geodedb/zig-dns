@@ -1562,6 +1562,8 @@ Remaining production recommendations (non-blocking, Won't Do):
 1. **GAP-0045** (High, test coverage): The core `resolveIterative` function (219 lines, 9 nesting levels) has zero test coverage. Won't Do -- requires mock DNS infrastructure.
 2. **GAP-0046** (High, fuzz testing): Wire parsers have no fuzz testing despite 7 bounds-check bugs found by manual review. Won't Do -- fuzz targets exist but CI integration deferred.
 
+Update 2026-12-24 (SONNY-8428): the recursive resolver validates replies along the chain of trust; see "DNSSEC" in the README for its limits. The rest of this paragraph describes the state before.
+
 **The library is NOT production-ready for DNSSEC-enabled deployments until GAP-0070 is resolved.** DNSSEC correctness at the validator level (wire-format conversion, canonical ordering, hash computation, chain-of-trust zone scoping) was fully resolved in the prior cycle. The remaining gap is that the validator is never invoked from the resolution pipeline. All four NSEC/NSEC3 validation functions are functional in isolation; they need to be wired into `recursive.zig`. Default (non-DNSSEC) resolution is unaffected. 543/543 tests pass in the default build.
 
 ---
@@ -1573,6 +1575,8 @@ Last updated: 2026-03-30
 ## Executive Summary
 
 The `spice` dependency is included in `build.zig.zon`, wired into `build.zig`, and fully integrated into the library. The `src/parallel.zig` module provides four parallel operations using spice's work-stealing thread pool with real DNS implementations:
+
+Update 2026-12-24 (SONNY-8428): this section describes the state of 2026-03-30. Of the operations below only `parallelZoneRecordParse` and its wrapper `parseRecordsParallel` are left. The other three did not do the DNS work their names suggest and were removed with their wrappers `parallelValidateSignatures` and `prefetchEntriesParallel`; signatures are validated by the recursive resolver.
 
 - `parallelZoneRecordParse` — wire-format record parsing via `ResourceRecord.parse()`
 - `parallelDnssecValidate` — structural RRSIG/DNSKEY validation (algorithm matching, protocol checks)
