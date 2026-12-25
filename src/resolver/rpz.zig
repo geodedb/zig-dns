@@ -75,7 +75,7 @@ pub const RpzRule = struct {
 
 /// RPZ match result
 pub const MatchResult = struct {
-    /// The rule that matched
+    /// The rule that matched, or a rule named "default" for the default action
     rule: *const RpzRule,
     /// Action to take
     action: RpzAction,
@@ -100,7 +100,8 @@ pub const ResponsePolicyZone = struct {
     enabled: bool = true,
     /// Zone priority
     priority: u16 = 0,
-    /// Default action when no rules match
+    /// Action when no rule matches. Anything but passthrough is final: zones
+    /// with a lower priority are not asked.
     default_action: RpzAction = .passthrough,
     /// Statistics
     stats: Stats,
@@ -181,26 +182,35 @@ pub const ResponsePolicyZone = struct {
                 rule.hits += 1;
                 self.stats.queries_matched += 1;
 
-                // Update action-specific stats
-                switch (rule.action) {
-                    .nxdomain, .nodata, .drop => self.stats.queries_blocked += 1,
-                    .redirect => self.stats.queries_redirected += 1,
-                    .passthrough, .log_only => self.stats.queries_allowed += 1,
-                    .local_data => self.stats.queries_allowed += 1,
-                }
-
-                return MatchResult{
-                    .rule = rule,
-                    .action = rule.action,
-                    .redirect_target = rule.redirect_target,
-                    .local_a = rule.local_data_a,
-                    .local_aaaa = rule.local_data_aaaa,
-                    .local_cname = rule.local_data_cname,
-                };
+                return self.apply(rule);
             }
         }
 
-        return null;
+        return switch (self.default_action) {
+            .passthrough => null,
+            inline else => |action| self.apply(&struct {
+                const rule = RpzRule{ .name = "default", .trigger = .qname, .pattern = "*", .action = action };
+            }.rule),
+        };
+    }
+
+    fn apply(self: *Self, rule: *const RpzRule) MatchResult {
+        // Update action-specific stats
+        switch (rule.action) {
+            .nxdomain, .nodata, .drop => self.stats.queries_blocked += 1,
+            .redirect => self.stats.queries_redirected += 1,
+            .passthrough, .log_only => self.stats.queries_allowed += 1,
+            .local_data => self.stats.queries_allowed += 1,
+        }
+
+        return MatchResult{
+            .rule = rule,
+            .action = rule.action,
+            .redirect_target = rule.redirect_target,
+            .local_a = rule.local_data_a,
+            .local_aaaa = rule.local_data_aaaa,
+            .local_cname = rule.local_data_cname,
+        };
     }
 
     /// Get statistics
@@ -596,4 +606,24 @@ test "helper functions" {
     const allow_rule = allowDomain("test", "good.com");
     try std.testing.expectEqual(RpzAction.passthrough, allow_rule.action);
     try std.testing.expectEqual(@as(u16, 0), allow_rule.priority);
+}
+
+test "SONNY-8428: the default action applies when no rule matches" {
+    const allocator = std.testing.allocator;
+    var zone = ResponsePolicyZone.init(allocator, "allow-list");
+    zone.default_action = .nxdomain;
+    try zone.addRule(.{ .name = "ours", .trigger = .qname, .pattern = "*.example.com", .action = .passthrough });
+
+    var manager = RpzManager.init(allocator);
+    defer manager.deinit();
+    try manager.addZone(zone);
+
+    try std.testing.expectEqual(RpzAction.passthrough, manager.check("www.example.com", .qname).?.action);
+    const result = manager.check("example.net", .qname).?;
+    try std.testing.expectEqual(RpzAction.nxdomain, result.action);
+    try std.testing.expectEqual(RpzAction.nxdomain, result.rule.action);
+    try std.testing.expectEqual(@as(u64, 1), manager.getStats().blocked);
+    try std.testing.expectEqual(@as(u64, 1), manager.getZone("allow-list").?.getStats().queries_blocked);
+    // Not a rule match
+    try std.testing.expectEqual(@as(u64, 1), manager.getZone("allow-list").?.getStats().queries_matched);
 }
