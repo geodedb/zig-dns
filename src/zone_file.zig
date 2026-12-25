@@ -293,7 +293,8 @@ pub const ZoneParser = struct {
         errdefer zone.deinit();
 
         var lines = std.mem.splitScalar(u8, content, '\n');
-        var in_parens = false;
+        // Open parentheses: line ends do not end the record (RFC 1035 Section 5.1)
+        var open_parens: usize = 0;
         var continued_line: std.ArrayList(u8) = .empty;
         defer continued_line.deinit(self.allocator);
         // RFC 1035 §5.1: a record whose line begins with blank inherits the
@@ -311,37 +312,25 @@ pub const ZoneParser = struct {
 
             // Skip empty lines
             const trimmed = std.mem.trim(u8, line, " \t\r");
-            if (trimmed.len == 0 and !in_parens) continue;
+            if (trimmed.len == 0) continue;
 
-            // Handle parentheses for multi-line records
-            if (in_parens) {
-                try continued_line.append(self.allocator, ' ');
-                try continued_line.appendSlice(self.allocator, trimmed);
-
-                if (std.mem.indexOfScalar(u8, trimmed, ')') != null) {
-                    in_parens = false;
-                    try self.parseLine(&zone, continued_line.items, paren_leading_blank);
-                    continued_line.clearRetainingCapacity();
-                }
+            if (open_parens == 0) paren_leading_blank = leading_blank;
+            const continues = open_parens > 0;
+            open_parens = try countOpenParens(trimmed, open_parens);
+            if (!continues and open_parens == 0) {
+                try self.parseLine(&zone, trimmed, leading_blank);
                 continue;
             }
 
-            if (std.mem.indexOfScalar(u8, trimmed, '(') != null) {
-                // Check if closing paren is on same line
-                if (std.mem.indexOfScalar(u8, trimmed, ')') != null) {
-                    try self.parseLine(&zone, trimmed, leading_blank);
-                } else {
-                    in_parens = true;
-                    paren_leading_blank = leading_blank;
-                    try continued_line.appendSlice(self.allocator, trimmed);
-                }
-                continue;
+            try continued_line.append(self.allocator, ' ');
+            try continued_line.appendSlice(self.allocator, trimmed);
+            if (open_parens == 0) {
+                try self.parseLine(&zone, continued_line.items, paren_leading_blank);
+                continued_line.clearRetainingCapacity();
             }
-
-            try self.parseLine(&zone, trimmed, leading_blank);
         }
 
-        if (in_parens) {
+        if (open_parens > 0) {
             return error.UnterminatedParenthesis;
         }
 
@@ -376,13 +365,28 @@ pub const ZoneParser = struct {
         return line;
     }
 
+    /// The number of parentheses open after `line`, with `open` before it.
+    /// Quoted ones do not count, and a quoted string ends on its line.
+    fn countOpenParens(line: []const u8, open: usize) !usize {
+        var count = open;
+        var in_quote = false;
+        for (line) |c| switch (c) {
+            '"' => in_quote = !in_quote,
+            '(' => if (!in_quote) {
+                count += 1;
+            },
+            ')' => if (!in_quote) {
+                if (count == 0) return error.UnterminatedParenthesis;
+                count -= 1;
+            },
+            else => {},
+        };
+        if (in_quote) return error.InvalidRData;
+        return count;
+    }
+
     fn parseLine(self: *Self, zone: *Zone, line: []const u8, leading_blank: bool) !void {
-        var cleaned = std.mem.trim(u8, line, " \t\r");
-
-        // Remove parentheses
-        cleaned = std.mem.trim(u8, cleaned, "()");
-        cleaned = std.mem.trim(u8, cleaned, " \t");
-
+        const cleaned = std.mem.trim(u8, line, " \t\r");
         if (cleaned.len == 0) return;
 
         // Check for directives
@@ -423,7 +427,6 @@ pub const ZoneParser = struct {
     fn parseResourceRecord(self: *Self, zone: *Zone, line: []const u8, leading_blank: bool) !void {
         var tokens = Tokenizer.init(line);
 
-        // First token could be: name, TTL, or class
         var name: []const u8 = "";
         // makeAbsolute allocates; track ownership so the buffer is freed once
         // it has been duped into the record and last_name (SEC-SR-8). The
@@ -447,12 +450,8 @@ pub const ZoneParser = struct {
             tokens = Tokenizer.init(line); // first token is data, not an owner
         } else if (std.mem.eql(u8, first, "@")) {
             name = self.origin;
-        } else if (Class.fromString(first) != null or parseTTL(first) catch null != null or RecordType.fromString(first) != null) {
-            // First token is TTL, class, or type - use last name
-            name = self.last_name;
-            tokens = Tokenizer.init(line); // Reset tokenizer
         } else {
-            // First token is the name
+            // The first token is the name, even if it reads like another field
             name = try self.makeAbsolute(first);
             name_owned = true;
         }
@@ -479,6 +478,8 @@ pub const ZoneParser = struct {
                 rtype = t;
                 break;
             }
+
+            return error.InvalidType;
         }
 
         const record_type = rtype orelse return error.InvalidType;
@@ -678,8 +679,8 @@ const Tokenizer = struct {
     }
 
     pub fn next(self: *Tokenizer) ?[]const u8 {
-        // Skip whitespace
-        while (self.pos < self.data.len and (self.data[self.pos] == ' ' or self.data[self.pos] == '\t')) {
+        // Skip whitespace. Parentheses only group lines, which is done by now.
+        while (self.pos < self.data.len and std.mem.indexOfScalar(u8, " \t()", self.data[self.pos]) != null) {
             self.pos += 1;
         }
 
@@ -711,7 +712,6 @@ const Tokenizer = struct {
             self.pos += 1;
         }
 
-        if (start == self.pos) return null;
         return self.data[start..self.pos];
     }
 };
@@ -1148,5 +1148,92 @@ test "SONNY-8428: an unterminated quoted string is an error" {
             zone.deinit();
             return error.TestUnexpectedResult;
         } else |err| try std.testing.expectEqual(error.InvalidRData, err);
+    }
+}
+
+test "SONNY-8428: a line without leading blank starts with its owner" {
+    var parser = ZoneParser.init(std.testing.allocator);
+    defer parser.deinit();
+    var zone = try parser.parse(
+        \\$ORIGIN example.com.
+        \\10 IN PTR host.example.com.
+        \\ns 3600 IN A 192.0.2.1
+        \\mx IN 60 A 192.0.2.2
+        \\in A 192.0.2.3
+        \\  30 A 192.0.2.4
+        \\
+    );
+    defer zone.deinit();
+
+    const Expected = struct { []const u8, RecordType, u32 };
+    const expected = [_]Expected{
+        .{ "10.example.com.", .ptr, 86400 },
+        .{ "ns.example.com.", .a, 3600 },
+        .{ "mx.example.com.", .a, 60 },
+        .{ "in.example.com.", .a, 86400 },
+        .{ "in.example.com.", .a, 30 },
+    };
+    try std.testing.expectEqual(expected.len, zone.records.items.len);
+    for (expected, zone.records.items) |want, rr| {
+        try std.testing.expectEqualStrings(want[0], rr.name);
+        try std.testing.expectEqual(want[1], rr.rtype);
+        try std.testing.expectEqual(want[2], rr.ttl);
+    }
+}
+
+test "SONNY-8428: unknown fields before the type are an error" {
+    for ([_][]const u8{ "www INN A 192.0.2.1\n", "www 60 70 A 192.0.2.1\n", "www IN bogus A 192.0.2.1\n" }) |line| {
+        var parser = ZoneParser.init(std.testing.allocator);
+        defer parser.deinit();
+        if (parser.parse(line)) |parsed| {
+            var zone = parsed;
+            zone.deinit();
+            return error.TestUnexpectedResult;
+        } else |err| try std.testing.expectEqual(error.InvalidType, err);
+    }
+}
+
+test "SONNY-8428: parentheses are blanks, except in quotes" {
+    var parser = ZoneParser.init(std.testing.allocator);
+    defer parser.deinit();
+    var zone = try parser.parse(
+        \\$ORIGIN example.com.
+        \\@ IN SOA ns host ( 1 2 3 4 5 )
+        \\@ IN SOA ns host (6 ; serial (
+        \\  7 8
+        \\  9 10)
+        \\a TXT "one" ( "two" ) "three (" ; not open
+        \\b TXT ( "four )"
+        \\  "five" )
+        \\c A (192.0.2.1)
+        \\
+    );
+    defer zone.deinit();
+    const records = zone.records.items;
+    try std.testing.expectEqual(@as(usize, 5), records.len);
+    try std.testing.expectEqual(@as(u32, 1), records[0].rdata.soa.serial);
+    try std.testing.expectEqual(@as(u32, 5), records[0].rdata.soa.minimum);
+    try std.testing.expectEqual(@as(u32, 6), records[1].rdata.soa.serial);
+    try std.testing.expectEqual(@as(u32, 10), records[1].rdata.soa.minimum);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "one", "two", "three (" }), records[2].rdata.txt);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "four )", "five" }), records[3].rdata.txt);
+    try std.testing.expectEqual([4]u8{ 192, 0, 2, 1 }, records[4].rdata.a);
+}
+
+test "SONNY-8428: parentheses and quotes must be balanced" {
+    const cases = [_]struct { anyerror, []const u8 }{
+        .{ error.UnterminatedParenthesis, "a TXT ( one\n" },
+        .{ error.UnterminatedParenthesis, "a TXT one )\n" },
+        .{ error.InvalidRData, "a TXT ( \"one\n two\" )\n" },
+    };
+    for (cases) |case| {
+        const expected, const text = case;
+        var parser = ZoneParser.init(std.testing.allocator);
+        defer parser.deinit();
+        if (parser.parse(text)) |parsed| {
+            var zone = parsed;
+            zone.deinit();
+            return error.TestUnexpectedResult;
+        } else |err| try std.testing.expectEqual(expected, err);
     }
 }
