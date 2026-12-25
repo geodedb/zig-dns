@@ -222,6 +222,12 @@ const max_minimized_queries: usize = 10;
 var test_responder: ?*const TestResponder = null;
 /// The same for sendQueryTcp.
 var test_tcp_responder: ?*const TestResponder = null;
+/// Lets the tests of other modules set `test_responder`. Empty in any other build.
+pub const testing = if (builtin.is_test) struct {
+    pub fn setResponder(responder: ?*const TestResponder) void {
+        test_responder = responder;
+    }
+} else struct {};
 const TestResponder = fn (query: []const u8, server: ServerAddress, allocator: std.mem.Allocator) error{OutOfMemory}![]u8;
 
 /// Recursive Resolver
@@ -1526,7 +1532,8 @@ pub const ResolveResult = struct {
     /// Resolution status
     status: ResolveStatus,
 
-    /// Raw response message (owned by caller)
+    /// Raw response message (owned by caller). If aliases were followed it is
+    /// the reply for the last target, whose name is in its question.
     answer: ?[]u8,
 
     /// Whether the result came from cache

@@ -242,39 +242,11 @@ pub const Client = struct {
         }
 
         // Perform resolution
-        const response = switch (self.config.mode) {
-            .stub => blk: {
-                const msg = try self.stub.?.resolve(hostname, qtype);
-                break :blk msg;
-            },
-            .recursive => blk: {
-                const result = try self.recursive.?.resolve(hostname, qtype);
-                if (result.answer) |answer| {
-                    break :blk try Message.parse(answer);
-                }
-                return error.NoAnswer;
-            },
-        };
+        const response = try self.query(hostname, qtype);
         defer self.allocator.free(response.data);
 
-        // Process response -- skip CNAME chain building when no CNAMEs present (PF-NEW-25).
-        // The common case (A/AAAA with no aliases) avoids the full buildCnameChain cost.
-        const has_cnames = hasCnameRecords(response);
-        var cname_chain: std.ArrayList([]const u8) = .empty;
-        defer {
-            for (cname_chain.items) |name_item| {
-                self.allocator.free(name_item);
-            }
-            cname_chain.deinit(self.allocator);
-        }
-        if (has_cnames) {
-            cname_chain = try buildCnameChain(self.allocator, response, response.data, hostname);
-        } else {
-            // No CNAMEs: the chain is just the query name itself.
-            try cname_chain.ensureTotalCapacity(self.allocator, 1);
-            const qname_copy = try self.allocator.dupe(u8, trimTrailingDot(hostname));
-            cname_chain.appendAssumeCapacity(qname_copy);
-        }
+        var cname_chain = try self.answerNames(response, hostname);
+        defer freeNames(self.allocator, &cname_chain);
 
         // Pre-allocate for typical small result sets (PF-NEW-24).
         var results: std.ArrayList([]const u8) = .empty;
@@ -294,7 +266,7 @@ pub const Client = struct {
             // DNS names are at most 253 chars; 256-byte buffer always suffices.
             const owner = rr.name.toStringBuf(&owner_buf, response.data) catch continue;
 
-            if (!nameInChain(cname_chain.items, owner)) {
+            if (rr.class != .in or !nameInChain(cname_chain.items, owner)) {
                 continue;
             }
 
@@ -358,17 +330,10 @@ pub const Client = struct {
         defer __obs_span.end(null);
         errdefer observability.endQuerySpan(__obs_span, false, "query failed");
 
-        const response = switch (self.config.mode) {
-            .stub => try self.stub.?.resolve(domain, .mx),
-            .recursive => blk: {
-                const result = try self.recursive.?.resolve(domain, .mx);
-                if (result.answer) |answer| {
-                    break :blk try Message.parse(answer);
-                }
-                return error.NoAnswer;
-            },
-        };
+        const response = try self.query(domain, .mx);
         defer self.allocator.free(response.data);
+        var cname_chain = try self.answerNames(response, domain);
+        defer freeNames(self.allocator, &cname_chain);
 
         var results: std.ArrayList(MXRecord) = .empty;
         errdefer {
@@ -379,8 +344,11 @@ pub const Client = struct {
         }
 
         var ans_iter = response.answers();
+        var owner_buf: [256]u8 = undefined;
         while (try ans_iter.next()) |rr| {
-            if (rr.rtype == .mx) {
+            if (rr.rtype == .mx and rr.class == .in) {
+                const owner = rr.name.toStringBuf(&owner_buf, response.data) catch continue;
+                if (!nameInChain(cname_chain.items, owner)) continue;
                 const mx_data = try rr.parseMX(response.data);
                 // Use stack buffer to avoid ArrayList overhead (PF-NEW-05)
                 var mx_buf: [256]u8 = undefined;
@@ -397,6 +365,41 @@ pub const Client = struct {
         const out = try results.toOwnedSlice(self.allocator);
         observability.endQuerySpan(__obs_span, true, "");
         return out;
+    }
+
+    /// Resolve with the resolver of the configured mode. The caller owns
+    /// `data` of the result.
+    fn query(self: *Self, name: []const u8, qtype: Type) !Message {
+        switch (self.config.mode) {
+            .stub => return self.stub.?.resolve(name, qtype),
+            .recursive => {
+                const result = try self.recursive.?.resolve(name, qtype);
+                const answer = result.answer orelse return error.NoAnswer;
+                errdefer self.allocator.free(answer);
+                return Message.parse(answer);
+            },
+        }
+    }
+
+    /// The names whose records answer a question for `name`: the name itself
+    /// and the aliases that `response` lists for it. The recursive resolver
+    /// follows aliases on its own; its reply is about the last target, which is
+    /// the name in the question. Free the result with `freeNames`.
+    fn answerNames(self: *Self, response: Message, name: []const u8) !std.ArrayList([]const u8) {
+        var question_buf: [name_mod.max_name_length]u8 = undefined;
+        const first = switch (self.config.mode) {
+            .stub => name,
+            .recursive => try name_mod.extractQnameBuf(&question_buf, response.data),
+        };
+        if (hasCnameRecords(response)) return buildCnameChain(self.allocator, response, response.data, first);
+
+        // Skip CNAME chain building when no CNAMEs present (PF-NEW-25): the
+        // common case (no aliases) avoids the full buildCnameChain cost.
+        var names: std.ArrayList([]const u8) = .empty;
+        errdefer names.deinit(self.allocator);
+        try names.ensureTotalCapacity(self.allocator, 1);
+        names.appendAssumeCapacity(try self.allocator.dupe(u8, trimTrailingDot(first)));
+        return names;
     }
 
     /// Clear the cache
@@ -447,6 +450,11 @@ pub const MXRecord = struct {
     preference: u16,
     exchange: []const u8,
 };
+
+fn freeNames(allocator: std.mem.Allocator, names: *std.ArrayList([]const u8)) void {
+    for (names.items) |name| allocator.free(name);
+    names.deinit(allocator);
+}
 
 fn trimTrailingDot(name: []const u8) []const u8 {
     if (name.len > 0 and name[name.len - 1] == '.') {
@@ -1163,4 +1171,46 @@ test "SONNY-8428: Client.resolve cleans up on every allocation failure" {
             if (!failing.has_induced_failure) break;
         }
     }
+}
+
+/// Test responder: "a" is an alias of "b", and "b" has an address and an MX
+/// record. Each reply also has records of an unrelated name.
+fn respondWithAlias(query: []const u8, _: stub_mod.ServerAddress, allocator: std.mem.Allocator) error{OutOfMemory}![]u8 {
+    const rtype = query[16];
+    const own: []const u8 = if (query[13] | 0x20 == 'a')
+        "\xc0\x0c\x00\x05\x00\x01\x00\x00\x00\x3c\x00\x03\x01b\x00"
+    else if (rtype == 1)
+        "\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x7f\x00\x00\x01"
+    else
+        "\xc0\x0c\x00\x0f\x00\x01\x00\x00\x00\x3c\x00\x05\x00\x01\x01m\x00";
+    const unrelated: []const u8 = if (rtype == 1)
+        "\x01x\x00\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x7f\x00\x00\x02"
+    else
+        "\x01x\x00\x00\x0f\x00\x01\x00\x00\x00\x3c\x00\x05\x00\x01\x01y\x00";
+    const resp = try std.mem.concat(allocator, u8, &.{ query[0..19], own, unrelated });
+    resp[2] = 0x84; // QR=1, AA=1
+    resp[7] = 2; // ANCOUNT
+    resp[11] = 0; // ARCOUNT
+    return resp;
+}
+
+test "SONNY-8428: recursive mode returns the records of an alias target" {
+    const allocator = std.testing.allocator;
+    recursive_mod.testing.setResponder(respondWithAlias);
+    defer recursive_mod.testing.setResponder(null);
+    var client = try Client.initWithConfig(allocator, .{ .mode = .recursive });
+    defer client.deinit();
+
+    var result = try client.resolveA("a");
+    defer result.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), result.addresses.len);
+    try std.testing.expectEqualStrings("127.0.0.1", result.addresses[0]);
+
+    const mx = try client.lookupMX("a");
+    defer {
+        for (mx) |record| allocator.free(record.exchange);
+        allocator.free(mx);
+    }
+    try std.testing.expectEqual(@as(usize, 1), mx.len);
+    try std.testing.expectEqualStrings("m", mx[0].exchange);
 }
