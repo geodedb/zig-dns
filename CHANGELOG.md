@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Parallel functions process every item, also when the pool takes only a part (SONNY-8428).
 - The recursive resolver judges a reply by the class and owner of its records and by the name just asked; replies to shortened names only lead to the next label. Failed queries go to the next server, and `RecursiveConfig.total_timeout_ms` (default 30 s) limits a whole resolution. Names with a trailing dot and the root name are accepted (SONNY-8428).
 - The timeout of a query over TCP, of a pipelined batch and of a zone transfer covers the whole operation, not each read (SONNY-8428).
+- The recursive resolver repeats a query over TCP when the reply has the TC bit (SONNY-8428).
 
 ## [0.1.31] - 2026-12-21
 

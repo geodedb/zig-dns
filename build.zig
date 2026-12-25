@@ -263,7 +263,7 @@ pub fn build(b: *std.Build) void {
     });
 
     // Internal -- Shared I/O helpers for TCP-based transports (timeout-aware
-    // connect, write, read using poll). Used by stub, tcp, and connection_pool.
+    // connect, write, read using poll). Used by stub, recursive, tcp, and connection_pool.
     // Declared early so stub_mod (below) can reference it.
     const transport_io_mod = b.addModule("transport_io", .{
         .root_source_file = b.path("src/transports/io.zig"),
@@ -304,6 +304,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "record", .module = record_mod },
             .{ .name = "cache", .module = cache_mod },
             .{ .name = "stub", .module = stub_mod },
+            .{ .name = "transport_io", .module = transport_io_mod },
             .{ .name = "net_compat", .module = net_compat_mod },
         },
     });

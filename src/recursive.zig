@@ -24,6 +24,7 @@ const clock_mod = @import("clock");
 const random_mod = @import("random");
 const stub_mod = @import("stub");
 const net = @import("net_compat");
+const io = @import("transport_io");
 // Observability seam (otel). When `-Dwith_otel=false` the seam's
 // helpers collapse to comptime-known no-ops and the optimizer drops
 // every span site below.
@@ -219,6 +220,8 @@ const max_minimized_queries: usize = 10;
 /// Test seam for the tests in this file: when set, sendQuery returns these
 /// bytes instead of using a socket. Compiled out of non-test builds.
 var test_responder: ?*const TestResponder = null;
+/// The same for sendQueryTcp.
+var test_tcp_responder: ?*const TestResponder = null;
 const TestResponder = fn (query: []const u8, server: ServerAddress, allocator: std.mem.Allocator) error{OutOfMemory}![]u8;
 
 /// Recursive Resolver
@@ -686,7 +689,12 @@ pub const RecursiveResolver = struct {
                 // Parse once here; reuse the parsed Message in callers (PF-19)
                 if (Message.parse(response)) |msg| {
                     if (!self.config.case_randomization or hasQnameCase(response, query_name)) {
-                        return QueryResult{ .response = response, .msg = msg };
+                        if (!msg.header.tc) return QueryResult{ .response = response, .msg = msg };
+                        // A truncated reply says nothing reliable: ask the same
+                        // server over TCP (RFC 7766 Section 5).
+                        self.allocator.free(response);
+                        if (try self.queryTcp(query, query_name, server, state)) |result| return result;
+                        continue;
                     }
                 } else |_| {}
             }
@@ -694,6 +702,33 @@ pub const RecursiveResolver = struct {
         }
 
         return error.NoResponse;
+    }
+
+    /// Repeat `query` over TCP. Null if there is no usable, complete reply.
+    fn queryTcp(self: *Self, query: []const u8, query_name: []const u8, server: ServerAddress, state: *ResolutionState) !?QueryResult {
+        if (state.query_count >= self.config.max_queries) return error.MaxQueriesExceeded;
+        const timeout_ms = try state.queryTimeout(self.config.timeout_ms);
+        state.query_count += 1;
+        const response = self.sendQueryTcp(query, server, timeout_ms) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+        if (message_mod.isReplyTo(response, query) and
+            (!self.config.case_randomization or hasQnameCase(response, query_name)))
+        {
+            if (Message.parse(response)) |msg| {
+                if (!msg.header.tc) return QueryResult{ .response = response, .msg = msg };
+            } else |_| {}
+        }
+        self.allocator.free(response);
+        return null;
+    }
+
+    fn sendQueryTcp(self: *Self, query: []const u8, server: ServerAddress, timeout_ms: u32) ![]u8 {
+        if (builtin.is_test) {
+            if (test_tcp_responder) |respond| return respond(query, server, self.allocator);
+        }
+        return io.exchangeTcp(self.allocator, server.address, query, timeout_ms);
     }
 
     /// Whether the question of `response` repeats `query_name` with the same
@@ -746,7 +781,7 @@ pub const RecursiveResolver = struct {
 
             // Receive response (capture source)
             // 4096 bytes matches EDNS default max payload (RFC 6891).
-            // Responses exceeding this are truncated and fall back to TCP.
+            // Longer replies have the TC bit; queryWithRetry then uses TCP.
             var buffer: [4096]u8 = undefined;
             // Zeroed, not undefined: a peer with no address (src_len 0) leaves
             // this unwritten, and it must then read as AF_UNSPEC, which
@@ -2914,4 +2949,49 @@ test "SONNY-8428: total_timeout_ms limits the whole resolution" {
     defer resolver.deinit();
     try std.testing.expectError(error.Timeout, resolver.resolve("a.b.c.example.com", .a));
     try std.testing.expectEqual(@as(usize, 1), test_query_count);
+}
+
+/// Like respondFromTable, but the reply for the full name is truncated: it
+/// has the TC bit and one of the two address records.
+fn respondTruncated(query: []const u8, server: ServerAddress, allocator: std.mem.Allocator) error{OutOfMemory}![]u8 {
+    const resp = try respondFromTable(query, server, allocator);
+    if (resp[7] == 0) return resp;
+    resp[2] |= 0x02; // TC=1
+    return resp;
+}
+
+fn respondComplete(query: []const u8, server: ServerAddress, allocator: std.mem.Allocator) error{OutOfMemory}![]u8 {
+    test_replies = &.{.{ .name = "www.example.com", .qtype = .a, .ancount = 2, .records = test_address ++ test_address }};
+    return respondFromTable(query, server, allocator);
+}
+
+test "SONNY-8428: a truncated reply is asked for again over TCP" {
+    const allocator = std.testing.allocator;
+    defer test_responder = null;
+    defer test_tcp_responder = null;
+    test_responder = respondTruncated;
+    const truncated = [_]TestReply{.{ .name = "www.example.com", .qtype = .a, .ancount = 1, .records = test_address }};
+
+    {
+        test_replies = &truncated;
+        test_query_count = 0;
+        test_tcp_responder = respondComplete;
+        var resolver = try RecursiveResolver.init(allocator, .{});
+        defer resolver.deinit();
+        const result = try resolver.resolve("www.example.com", .a);
+        defer allocator.free(result.answer.?);
+        const msg = try Message.parse(result.answer.?);
+        try std.testing.expect(!msg.header.tc);
+        try std.testing.expectEqual(@as(u16, 2), msg.header.ancount);
+        // The TCP query counts too.
+        try std.testing.expectEqual(@as(usize, 4), test_query_count);
+    }
+
+    // Also truncated over TCP: not an answer, and not cached.
+    test_replies = &truncated;
+    test_tcp_responder = respondTruncated;
+    var resolver = try RecursiveResolver.init(allocator, .{});
+    defer resolver.deinit();
+    try std.testing.expectError(error.NoResponse, resolver.resolve("www.example.com", .a));
+    try std.testing.expectEqual(@as(usize, 0), resolver.cache.len());
 }
