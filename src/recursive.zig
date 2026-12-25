@@ -99,7 +99,8 @@ pub const RecursiveConfig = struct {
     /// lookups of name server addresses. 0 means no limit.
     total_timeout_ms: u32 = 30_000,
 
-    /// Cache size (number of entries)
+    /// Size (number of entries) of `RecursiveResolver.cache`, which is filled
+    /// with the answers. The resolver itself does not answer from it.
     cache_size: usize = 10000,
 
     /// Validate replies with DNSSEC (RFC 4035 Section 5), from
@@ -1080,7 +1081,10 @@ pub const RecursiveResolver = struct {
         var ans_iter = msg.answers();
         while (try ans_iter.next()) |rr| {
             if (rr.class != .in or !rr.name.eql(q.qname, response, response)) continue;
-            try self.cache.putRecord(qname, rr.rtype, rr.class, rr.rdata, rr.ttl);
+            // The message is gone when the entry is used
+            const rdata = try rr.expandRdata(self.allocator, response, .keep);
+            defer self.allocator.free(rdata);
+            try self.cache.putRecord(qname, rr.rtype, rr.class, rdata, rr.ttl);
         }
     }
 
@@ -2827,4 +2831,16 @@ test "SONNY-8428: a type without a name is no obstacle" {
     defer resolver.deinit();
     // Fails at the name, before anything is sent
     try std.testing.expectError(error.InvalidName, resolver.resolve("example..com", Type.fromInt(65280)));
+}
+
+test "SONNY-8428: cached records need no message" {
+    var resolver = try RecursiveResolver.init(std.testing.allocator, .{});
+    defer resolver.deinit();
+    // example.com MX 10 mail.example.com, with the names compressed
+    const reply = "\x00\x01\x84\x00\x00\x01\x00\x01\x00\x00\x00\x00" ++ "\x07example\x03com\x00\x00\x0f\x00\x01" ++
+        "\xc0\x0c\x00\x0f\x00\x01\x00\x00\x00\x3c\x00\x09\x00\x0a\x04mail\xc0\x0c";
+    try resolver.cacheResponse(reply, try Message.parse(reply));
+    const entry = resolver.cache.get("example.com", .mx, .in).?;
+    var records = dns_cache_mod.PackedRdataIterator.init(entry.rdata);
+    try std.testing.expectEqualStrings("\x00\x0a\x04mail\x07example\x03com\x00", records.next().?);
 }

@@ -60,10 +60,10 @@ pub const ClientConfig = struct {
     /// Cache size (0 to disable)
     cache_size: usize = 1000,
 
-    /// Whether to use EDNS
+    /// Not used yet: queries carry no EDNS record
     use_edns: bool = true,
 
-    /// EDNS UDP payload size
+    /// Not used yet, see `use_edns`
     edns_payload_size: u16 = 4096,
 };
 

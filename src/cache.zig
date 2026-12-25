@@ -109,8 +109,8 @@ pub const Cache = struct {
 
     /// Add a record to the cache
     pub fn put(self: *Self, domain: []const u8, rr: ResourceRecord) !void {
-        // Don't cache records with TTL of 0
-        if (rr.ttl == 0) {
+        // Don't cache records with TTL of 0, or anything without room for it
+        if (rr.ttl == 0 or self.max_entries == 0) {
             return;
         }
 
@@ -550,4 +550,11 @@ test "SONNY-8428: Cache limits the records per name and type" {
     // Other names are not affected.
     try cache.put("example.org", testRecord(.a, &.{ 192, 0, 2, 1 }));
     try std.testing.expect(cache.get("example.org", .a, .in) != null);
+}
+
+test "SONNY-8428: a cache without entries stores nothing" {
+    var cache = Cache.init(std.testing.allocator, 0);
+    defer cache.deinit();
+    try cache.put("example.com", testRecord(.a, &.{ 192, 0, 2, 1 }));
+    try std.testing.expect(cache.get("example.com", .a, .in) == null);
 }
