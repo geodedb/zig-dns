@@ -286,7 +286,7 @@ pub fn parseDoQResponse(data: []const u8) ![]const u8 {
     if (msg_len > DoQTransport.max_message_size or data.len > DoQTransport.max_message_size + 2) {
         return error.MessageTooLarge;
     }
-    if (msg_len + 2 > data.len) {
+    if (@as(usize, msg_len) + 2 > data.len) {
         return error.InvalidResponse;
     }
 
@@ -518,7 +518,7 @@ pub const MockDoQ = struct {
 
         // Check 2-byte length prefix
         const length = std.mem.readInt(u16, frame[0..2], .big);
-        if (length + 2 != frame.len) return false;
+        if (@as(usize, length) + 2 != frame.len) return false;
 
         // Check Message ID = 0
         if (frame[2] != 0 or frame[3] != 0) return false;
@@ -796,4 +796,15 @@ test "SONNY-8428: DoQ closes the connection after a reply that does not match" {
         } else |err| try std.testing.expectEqual(expected, err);
         try std.testing.expect(!doq_transport.connected);
     }
+}
+
+test "SONNY-8428: parseDoQResponse with a length prefix near the u16 limit" {
+    for ([_]u8{ 0xfd, 0xfe, 0xff }) |low| {
+        try std.testing.expectError(error.InvalidResponse, parseDoQResponse(&.{ 0xff, low, 0, 0 }));
+    }
+    const largest = try std.testing.allocator.alloc(u8, DoQTransport.max_message_size + 2);
+    defer std.testing.allocator.free(largest);
+    @memset(largest, 0);
+    @memset(largest[0..2], 0xff);
+    try std.testing.expectEqual(DoQTransport.max_message_size, (try parseDoQResponse(largest)).len);
 }

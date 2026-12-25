@@ -229,7 +229,7 @@ pub const OptionIterator = struct {
             .data = self.data[self.offset + 4 ..][0..length],
         };
 
-        self.offset += 4 + length;
+        self.offset += @as(usize, 4) + length;
 
         return option;
     }
