@@ -84,7 +84,7 @@ pub const RootServers = struct {
 
 /// Recursive resolver configuration
 pub const RecursiveConfig = struct {
-    /// Maximum recursion depth (to prevent loops)
+    /// Maximum number of referrals followed for one name (to prevent loops)
     max_depth: u8 = 32,
 
     /// Maximum number of queries per resolution
@@ -92,6 +92,10 @@ pub const RecursiveConfig = struct {
 
     /// Query timeout in milliseconds
     timeout_ms: u32 = 5000,
+
+    /// Time limit for a whole resolution in milliseconds, including the
+    /// lookups of name server addresses. 0 means no limit.
+    total_timeout_ms: u32 = 30_000,
 
     /// Cache size (number of entries)
     cache_size: usize = 10000,
@@ -121,13 +125,14 @@ pub const RecursiveConfig = struct {
     /// with none configured every validation result is indeterminate.
     dnssec_trust_anchors: []const dnssec_mod.Validator.TrustAnchor = &.{},
 
-    /// Enable QNAME minimization (RFC 7816)
+    /// Enable QNAME minimization (RFC 9156)
     qname_minimization: bool = true,
 
     /// Enable 0x20 case randomization for cache poisoning protection
     case_randomization: bool = true,
 
-    /// Maximum number of servers to try per resolution step (sequential)
+    /// Maximum number of servers to try per question (sequential). A server
+    /// that fails or gives an unusable reply counts.
     max_server_attempts: u8 = 2,
 };
 
@@ -154,6 +159,46 @@ const Referral = struct {
     }
 };
 
+/// The zone whose servers are being asked, and how far the current question got.
+const ZoneCut = struct {
+    name: []const u8 = ".",
+    servers: []const ServerAddress,
+    /// Whether `name` and `servers` are allocated.
+    owned: bool = false,
+    /// Index of the server that is asked first.
+    first: usize = 0,
+    /// Number of servers that were asked the current question.
+    tried: usize = 0,
+
+    fn deinit(self: ZoneCut, allocator: std.mem.Allocator) void {
+        if (!self.owned) return;
+        allocator.free(self.name);
+        allocator.free(self.servers);
+    }
+
+    /// Start a new question with the server that answered the last one.
+    fn keepServer(self: *ZoneCut) void {
+        self.first = (self.first + self.tried - 1) % self.servers.len;
+        self.tried = 0;
+    }
+};
+
+/// What a reply says about the name just asked; see `classifyReply`.
+const ReplyKind = union(enum) {
+    answer,
+    /// CNAME with this target
+    alias: []const u8,
+    no_name,
+    no_data,
+    referral: Referral,
+    /// No zone cut at this shortened name
+    more_labels,
+    /// The server reports an error
+    server_error,
+    /// The reply does not answer the question
+    unusable,
+};
+
 /// QR-02: Shared constant from types module; see types.max_spurious_discards.
 const max_spurious_discards = types_mod.max_spurious_discards;
 
@@ -167,9 +212,14 @@ const max_spurious_discards = types_mod.max_spurious_discards;
 ///     from one response (storage bound, not traversal depth)
 const max_cname_chain_length: usize = 8;
 
+/// After this many questions for a shortened name the full name is asked
+/// (MAX_MINIMISE_COUNT of RFC 9156 Section 2.3).
+const max_minimized_queries: usize = 10;
+
 /// Test seam for the tests in this file: when set, sendQuery returns these
 /// bytes instead of using a socket. Compiled out of non-test builds.
-var test_responder: ?*const fn (query: []const u8, allocator: std.mem.Allocator) error{OutOfMemory}![]u8 = null;
+var test_responder: ?*const TestResponder = null;
+const TestResponder = fn (query: []const u8, server: ServerAddress, allocator: std.mem.Allocator) error{OutOfMemory}![]u8;
 
 /// Recursive Resolver
 /// Performs full iterative resolution from root servers
@@ -258,13 +308,16 @@ pub const RecursiveResolver = struct {
         errdefer observability.endQuerySpan(__obs_span, false, "query failed");
 
         var state = ResolutionState{
-            .original_qname = domain,
+            .original_qname = try normalizeName(domain),
             .qtype = qtype,
             .depth = 0,
             .query_count = 0,
             .current_zone = ".",
             .cname_chain = .empty,
         };
+        if (self.config.total_timeout_ms != 0) {
+            state.deadline_ms = timeMilli() + self.config.total_timeout_ms;
+        }
         defer state.deinit(self.allocator);
 
         const out = try self.resolveIterative(&state);
@@ -282,260 +335,231 @@ pub const RecursiveResolver = struct {
     ///
     /// The resolution loop processes referrals by extracting NS records and their
     /// glue addresses from responses, then querying the referred servers until an
-    /// answer, NXDOMAIN, or NODATA response is received.
+    /// answer, NXDOMAIN, or NODATA response is received. A reply counts only for
+    /// the name just asked: see `classifyReply`.
     fn resolveIterative(self: *Self, state: *ResolutionState) !ResolveResult {
-        var current_servers: []const ServerAddress = self.root_servers;
-        // Track dynamically-allocated server list for proper memory management.
-        // When non-null, this owns the memory that current_servers points into.
-        var owned_servers: ?std.ArrayList(ServerAddress) = null;
-        defer if (owned_servers) |*os| os.deinit(self.allocator);
+        var zone = ZoneCut{ .servers = self.root_servers };
+        defer zone.deinit(self.allocator);
 
-        var current_zone: []const u8 = ".";
-        var owned_zone: ?[]const u8 = null;
-        defer if (owned_zone) |oz| self.allocator.free(oz);
+        // Number of labels of the next question, and of questions for a
+        // shortened name so far.
+        var labels: usize = 1;
+        var minimized: usize = 0;
+        var referrals: usize = 0;
 
-        var zone_depth: usize = 0;
+        // Outcome if no server gives a usable reply to the current question.
+        var failed_reply: ?[]u8 = null;
+        defer if (failed_reply) |reply| self.allocator.free(reply);
+        var failure: error{ NoResponse, OutOfBailiwickReferral } = error.NoResponse;
 
-        // Main resolution loop (labeled for CNAME restart)
-        outer: while (state.query_count < self.config.max_queries) {
+        while (true) {
             // Determine what to query based on QNAME minimization
-            const query_name = if (self.config.qname_minimization)
-                try self.getMinimizedQname(state.original_qname, zone_depth)
-            else
-                try self.allocator.dupe(u8, state.original_qname);
+            const total = labelCount(state.original_qname);
+            const is_full = !self.config.qname_minimization or
+                labels >= total or minimized >= max_minimized_queries;
+            const query_name = try self.getMinimizedQname(state.original_qname, if (is_full) total else labels - 1);
             defer self.allocator.free(query_name);
-
-            // Determine query type: NS for intermediate queries, original type for final
-            const query_type = if (self.config.qname_minimization and !std.ascii.eqlIgnoreCase(query_name, state.original_qname))
-                Type.ns
-            else
-                state.qtype;
 
             // Build and send query; receives both raw bytes and pre-parsed
             // Message to avoid redundant parsing (PF-19).
-            const qr = try self.queryWithRetry(
+            const qr = self.queryWithRetry(
                 query_name,
-                query_type,
-                current_servers,
+                // NS for intermediate queries, original type for the final one
+                if (is_full) state.qtype else .ns,
+                &zone,
                 state,
-            );
+            ) catch |err| switch (err) {
+                error.NoResponse => {
+                    const reply = failed_reply orelse return failure;
+                    failed_reply = null;
+                    return ResolveResult{ .status = .servfail, .answer = reply, .from_cache = false };
+                },
+                else => return err,
+            };
             const response = qr.response;
             defer self.allocator.free(response);
-
-            // Reuse the already-parsed Message from queryWithRetry (PF-19)
             const msg = qr.msg;
 
-            // Verify 0x20 case randomization if enabled
-            if (self.config.case_randomization) {
-                if (state.last_query_name) |expected_qname| {
-                    // Use stack buffer to avoid heap allocation on every 0x20 query (PF-NEW-01)
-                    var qname_buf: [name_mod.max_name_length]u8 = undefined;
-                    const response_qname = name_mod.extractQnameBuf(&qname_buf, response) catch null;
-                    if (response_qname) |rq| {
-                        if (!name_mod.verifyCase0x20(expected_qname, rq)) {
-                            // Potential spoofing attempt - retry with different server
-                            continue :outer;
-                        }
-                    }
-                }
-            }
+            var target_buf: [name_mod.max_name_length]u8 = undefined;
+            const kind = self.classifyReply(response, msg, query_name, is_full, state.qtype, zone.name, &target_buf) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.OutOfBailiwickReferral => {
+                    failure = error.OutOfBailiwickReferral;
+                    continue;
+                },
+                // Malformed records: ask the next server.
+                else => continue,
+            };
 
-            // Handle response based on RCODE
-            switch (msg.header.rcode) {
-                .name_error => {
-                    // NXDOMAIN - name does not exist
+            switch (kind) {
+                // Ask the next server.
+                .unusable => continue,
+                .server_error => {
+                    const copy = try self.allocator.dupe(u8, response);
+                    if (failed_reply) |old| self.allocator.free(old);
+                    failed_reply = copy;
+                    continue;
+                },
+                .no_name => return ResolveResult{
+                    .status = .nxdomain,
+                    .answer = try self.allocator.dupe(u8, response),
+                    .from_cache = false,
+                },
+                .no_data => return ResolveResult{
+                    .status = .nodata,
+                    .answer = try self.allocator.dupe(u8, response),
+                    .from_cache = false,
+                },
+                .answer => {
+                    // GAP-0839: Validate DNSSEC before caching.
+                    // Bogus responses (and, in strict mode,
+                    // insecure/indeterminate ones) fail closed
+                    // here: the error propagates before the
+                    // response is cached or returned.
+                    const dnssec_status = try self.enforceDnssecPolicy(response, msg);
+
+                    self.cacheResponse(response, msg) catch |err| {
+                        // Cache population is best-effort; resolution succeeds regardless.
+                        // Log at debug level so operators can diagnose cache issues.
+                        std.log.debug("cacheResponse failed: {}", .{err});
+                    };
                     return ResolveResult{
-                        .status = .nxdomain,
+                        .status = .success,
                         .answer = try self.allocator.dupe(u8, response),
                         .from_cache = false,
+                        .dnssec = dnssec_status,
                     };
                 },
-                .server_failure => {
-                    // SERVFAIL - try next server
-                    continue :outer;
+                .alias => |target| {
+                    try state.cname_chain.ensureUnusedCapacity(self.allocator, 1);
+                    state.cname_chain.appendAssumeCapacity(try self.allocator.dupe(u8, target));
+                    if (state.cname_chain.items.len > max_cname_chain_length) {
+                        return error.CnameLoopDetected;
+                    }
+
+                    // Restart resolution for the target from the root
+                    state.original_qname = state.cname_chain.items[state.cname_chain.items.len - 1];
+                    zone.deinit(self.allocator);
+                    zone = .{ .servers = self.root_servers };
+                    labels = 1;
+                    minimized = 0;
+                    referrals = 0;
                 },
-                .no_error => {
-                    // Check for answers
-                    if (msg.header.ancount > 0) {
-                        // Check for CNAME and desired record type in answer section
-                        var cname_found = false;
-                        var ans_iter = msg.answers();
-                        while (try ans_iter.next()) |rr| {
-                            if (rr.rtype == .cname and state.qtype != .cname) {
-                                // Follow CNAME chain
-                                // Use stack buffer + single dupe instead of toString + dupe
-                                // to avoid an intermediate heap allocation (PF-NEW-03).
-                                const cname_target = try rr.parseName(response);
-                                var cname_buf: [256]u8 = undefined;
-                                const target_str = try cname_target.toStringBuf(&cname_buf, response);
+                .referral => |ref| {
+                    // Free referral-owned memory (zone, server names, servers slice)
+                    // after we have extracted what we need (PF-NEW-02).
+                    defer ref.deinit(self.allocator);
 
-                                try state.cname_chain.ensureUnusedCapacity(self.allocator, 1);
-                                state.cname_chain.appendAssumeCapacity(try self.allocator.dupe(u8, target_str));
+                    // QA-AUDIT-05: Enforce max_depth to prevent
+                    // infinite delegation chains.
+                    referrals += 1;
+                    if (referrals > self.config.max_depth) return error.MaxDepthExceeded;
 
-                                if (state.cname_chain.items.len > max_cname_chain_length) {
-                                    return error.CnameLoopDetected;
-                                }
-
-                                // Restart resolution for CNAME target from root
-                                state.original_qname = state.cname_chain.items[state.cname_chain.items.len - 1];
-
-                                // Reset to root servers, freeing any dynamically-owned servers
-                                if (owned_servers) |*os| {
-                                    os.deinit(self.allocator);
-                                    owned_servers = null;
-                                }
-                                current_servers = self.root_servers;
-
-                                if (owned_zone) |oz| {
-                                    self.allocator.free(oz);
-                                    owned_zone = null;
-                                }
-                                current_zone = ".";
-                                zone_depth = 0;
-
-                                cname_found = true;
-                                break; // Break from inner ans_iter loop
-                            }
-
-                            if (rr.rtype == state.qtype) {
-                                // GAP-0839: Validate DNSSEC before caching.
-                                // Bogus responses (and, in strict mode,
-                                // insecure/indeterminate ones) fail closed
-                                // here: the error propagates before the
-                                // response is cached or returned.
-                                const dnssec_status = try self.enforceDnssecPolicy(response, msg);
-
-                                // Found the answer
-                                self.cacheResponse(response, msg) catch |err| {
-                                    // Cache population is best-effort; resolution succeeds regardless.
-                                    // Log at debug level so operators can diagnose cache issues.
-                                    std.log.debug("cacheResponse failed: {}", .{err});
-                                };
-                                return ResolveResult{
-                                    .status = .success,
-                                    .answer = try self.allocator.dupe(u8, response),
-                                    .from_cache = false,
-                                    .dnssec = dnssec_status,
-                                };
-                            }
-                        }
-
-                        // If CNAME was found, restart resolution from the outer loop
-                        if (cname_found) {
-                            continue :outer;
-                        }
-
-                        // Got answers but not the type we wanted - check for delegation
-                    }
-
-                    // Check for referral (NS records in authority section)
-                    if (msg.header.nscount > 0) {
-                        const referral = try self.extractReferral(response, msg);
-                        if (referral) |ref| {
-                            // Free referral-owned memory (zone, server names, servers slice)
-                            // after we have extracted what we need (PF-NEW-02).
-                            defer ref.deinit(self.allocator);
-
-                            // SECURITY (A7, #296): reject upward/lateral referrals.
-                            // The delegated zone must descend from (or equal) the
-                            // zone we are currently asking about. Following a
-                            // referral to an unrelated zone would let a malicious
-                            // or on-path server redirect resolution and poison the
-                            // cache for arbitrary names.
-                            if (!isSubdomainOf(ref.zone, current_zone)) {
-                                return error.OutOfBailiwickReferral;
-                            }
-
-                            // Collect addresses for referred NS servers
-                            var new_servers: std.ArrayList(ServerAddress) = .empty;
-                            errdefer new_servers.deinit(self.allocator);
-                            // PF-NEW-23: Pre-allocate to match referral size
-                            // (avoids reallocations when resolving NS addresses).
-                            try new_servers.ensureTotalCapacity(self.allocator, ref.servers.len);
-
-                            for (ref.servers) |ns| {
-                                if (ns.address) |addr| {
-                                    try new_servers.append(self.allocator, addr);
-                                } else {
-                                    // Need to resolve NS hostname (glue missing)
-                                    // Propagate parent state's depth and query budget to
-                                    // prevent amplification via deeply nested NS chains (PF-31).
-                                    // OOM is propagated; other resolution failures skip this NS (QM-NEW-05).
-                                    const ns_result = (try self.resolveNsAddress(ns.name, state)) orelse continue;
-                                    try new_servers.append(self.allocator, ns_result);
-                                }
-                            }
-
-                            if (new_servers.items.len > 0) {
-                                // Allocate before releasing anything, so a
-                                // failure leaves the current state intact.
-                                const new_zone = try self.allocator.dupe(u8, ref.zone);
-
-                                // Free previously owned zone and server memory
-                                if (owned_zone) |oz| self.allocator.free(oz);
-                                if (owned_servers) |*os| os.deinit(self.allocator);
-
-                                // Transfer ownership: new_servers becomes owned_servers.
-                                // Reset it so its errdefer has nothing left to free.
-                                owned_servers = new_servers;
-                                new_servers = .empty;
-                                current_servers = owned_servers.?.items;
-
-                                owned_zone = new_zone;
-                                current_zone = new_zone;
-                                zone_depth += 1;
-
-                                // QA-AUDIT-05: Enforce max_depth to prevent
-                                // infinite delegation chains.
-                                if (zone_depth > self.config.max_depth) {
-                                    return error.MaxDepthExceeded;
-                                }
-
-                                continue :outer;
-                            } else {
-                                new_servers.deinit(self.allocator);
-                            }
-                        }
-                    }
-
-                    // No answer and no referral - might be NODATA
-                    if (msg.header.ancount == 0 and msg.header.nscount > 0) {
-                        // Check for SOA in authority (indicates NODATA)
-                        var auth_iter = msg.authority();
-                        while (try auth_iter.next()) |rr| {
-                            if (rr.rtype == .soa) {
-                                return ResolveResult{
-                                    .status = .nodata,
-                                    .answer = try self.allocator.dupe(u8, response),
-                                    .from_cache = false,
-                                };
-                            }
-                        }
-                    }
+                    const next = try self.enterZone(ref, state) orelse continue;
+                    zone.deinit(self.allocator);
+                    zone = next;
+                    labels = labelCount(zone.name) + 1;
                 },
-                else => {
-                    // Other error codes
-                    return ResolveResult{
-                        .status = .servfail,
-                        .answer = try self.allocator.dupe(u8, response),
-                        .from_cache = false,
-                    };
+                .more_labels => {
+                    minimized += 1;
+                    labels += 1;
+                    zone.keepServer();
                 },
             }
 
-            // If we reach here, try with more labels (for QNAME minimization)
-            if (self.config.qname_minimization) {
-                zone_depth += 1;
-                // QA-AUDIT-05: Use configurable max_depth instead of magic number.
-                if (zone_depth > self.config.max_depth) {
-                    return error.MaxDepthExceeded;
-                }
-            } else {
-                break;
-            }
+            // The next question is a new one: forget the failures.
+            if (failed_reply) |old| self.allocator.free(old);
+            failed_reply = null;
+            failure = error.NoResponse;
+        }
+    }
+
+    /// The servers of the zone that `ref` leads to, or null if none of them has
+    /// a known address.
+    fn enterZone(self: *Self, ref: Referral, state: *ResolutionState) error{OutOfMemory}!?ZoneCut {
+        var servers: std.ArrayList(ServerAddress) = .empty;
+        errdefer servers.deinit(self.allocator);
+        // PF-NEW-23: Pre-allocate to match referral size
+        // (avoids reallocations when resolving NS addresses).
+        try servers.ensureTotalCapacity(self.allocator, ref.servers.len);
+        for (ref.servers) |ns| {
+            if (ns.address) |addr| servers.appendAssumeCapacity(addr);
         }
 
-        return error.MaxQueriesExceeded;
+        // Without glue, resolve NS hostnames, but not more than will be asked.
+        // Propagate parent state's depth and query budget to
+        // prevent amplification via deeply nested NS chains (PF-31).
+        // OOM is propagated; other resolution failures skip this NS (QM-NEW-05).
+        for (ref.servers) |ns| {
+            if (servers.items.len >= self.config.max_server_attempts) break;
+            if (ns.address != null) continue;
+            const addr = (try self.resolveNsAddress(ns.name, state)) orelse continue;
+            servers.appendAssumeCapacity(addr);
+        }
+        if (servers.items.len == 0) {
+            servers.deinit(self.allocator);
+            return null;
+        }
+
+        const name = try self.allocator.dupe(u8, ref.zone);
+        errdefer self.allocator.free(name);
+        return ZoneCut{ .name = name, .servers = try servers.toOwnedSlice(self.allocator), .owned = true };
+    }
+
+    /// Decide what `response` says about the name just asked.
+    ///
+    /// Answer records count only if they have class IN and the name just asked
+    /// as owner. For a shortened name (`is_full` false) neither they nor an
+    /// empty reply say anything about the full name; they only mean that no
+    /// zone cut was reported and one more label can be asked. NXDOMAIN also
+    /// covers all names below (RFC 8020). `target_buf` receives the target of
+    /// an alias.
+    fn classifyReply(
+        self: *Self,
+        response: []const u8,
+        msg: Message,
+        query_name: []const u8,
+        is_full: bool,
+        qtype: Type,
+        zone_name: []const u8,
+        target_buf: *[name_mod.max_name_length]u8,
+    ) !ReplyKind {
+        switch (msg.header.rcode) {
+            .no_error, .name_error => {},
+            else => return .server_error,
+        }
+        const name_error = msg.header.rcode == .name_error;
+
+        var wire_buf: [name_mod.max_name_length]u8 = undefined;
+        const qname = try Name.encodeBuf(query_name, &wire_buf);
+        var alias: ?ResourceRecord = null;
+        var answers = msg.answers();
+        while (try answers.next()) |rr| {
+            if (rr.class != .in or !rr.name.eql(qname, response, null)) continue;
+            if (!is_full) return .more_labels;
+            if (rr.rtype == qtype or qtype == .any) return if (name_error) .unusable else .answer;
+            if (rr.rtype == .cname and alias == null) alias = rr;
+        }
+        // An RCODE next to an alias is about its target (RFC 6604), which is
+        // resolved on its own.
+        if (alias) |rr| {
+            return .{ .alias = try nameText(try rr.parseName(response), target_buf, response) };
+        }
+        if (name_error) return .no_name;
+
+        if (try self.extractReferral(response, msg, query_name, zone_name)) |ref| return .{ .referral = ref };
+        if (!is_full) return .more_labels;
+        if (msg.header.ancount != 0) return .unusable;
+
+        // NODATA has the SOA of the zone, or nothing at all (RFC 2308 Section 2.2).
+        var authority = msg.authority();
+        while (try authority.next()) |rr| {
+            if (rr.rtype != .soa or rr.class != .in) continue;
+            var soa_buf: [name_mod.max_name_length]u8 = undefined;
+            const soa_name = try nameText(rr.name, &soa_buf, response);
+            if (isSubdomainOf(query_name, soa_name) and isSubdomainOf(soa_name, zone_name)) return .no_data;
+        }
+        return if (msg.header.aa and msg.header.nscount == 0) .no_data else .unusable;
     }
 
     /// Implements QNAME minimization per RFC 9156.
@@ -593,14 +617,16 @@ pub const RecursiveResolver = struct {
         msg: Message,
     };
 
-    /// Query servers with retry logic.
-    /// Returns both the raw response and the parsed Message to avoid
-    /// redundant parsing in callers (PF-19).
+    /// Ask the servers of `zone` that have not been asked this question yet,
+    /// until one replies. Returns both the raw response and the parsed Message
+    /// to avoid redundant parsing in callers (PF-19). A further call with the
+    /// same question goes on with the next server; error.NoResponse means that
+    /// `max_server_attempts` or the servers are used up.
     fn queryWithRetry(
         self: *Self,
         domain: []const u8,
         qtype: Type,
-        servers: []const ServerAddress,
+        zone: *ZoneCut,
         state: *ResolutionState,
     ) !QueryResult {
         // Generate query ID using OS CSPRNG (SEC-C24: prevents cache poisoning)
@@ -640,13 +666,15 @@ pub const RecursiveResolver = struct {
         // GAP-0840: the dnssec config flag now drives the EDNS DO bit.
         const query = try message_mod.buildQueryBuf(&query_buf, id, query_name, qtype, .in, false, self.config.dnssec);
 
-        // Try servers in order
-        const max_tries = @min(servers.len, self.config.max_server_attempts);
-        for (servers[0..max_tries]) |server| {
+        const max_tries = @min(zone.servers.len, self.config.max_server_attempts);
+        while (zone.tried < max_tries) {
             // Every query sent counts, whether or not it gets a usable answer.
             if (state.query_count >= self.config.max_queries) return error.MaxQueriesExceeded;
+            const timeout_ms = try state.queryTimeout(self.config.timeout_ms);
+            const server = zone.servers[(zone.first + zone.tried) % zone.servers.len];
+            zone.tried += 1;
             state.query_count += 1;
-            const response = self.sendQuery(query, server) catch |err| switch (err) {
+            const response = self.sendQuery(query, server, timeout_ms) catch |err| switch (err) {
                 // OOM is fatal and must not be silently degraded to NoResponse;
                 // re-raise it like the stub resolver does (REL-4).
                 error.OutOfMemory => return error.OutOfMemory,
@@ -657,9 +685,7 @@ pub const RecursiveResolver = struct {
             if (message_mod.isReplyTo(response, query)) {
                 // Parse once here; reuse the parsed Message in callers (PF-19)
                 if (Message.parse(response)) |msg| {
-                    // Without a question the 0x20 check has nothing to compare:
-                    // try the next server.
-                    if (msg.header.qdcount != 0 or !self.config.case_randomization) {
+                    if (!self.config.case_randomization or hasQnameCase(response, query_name)) {
                         return QueryResult{ .response = response, .msg = msg };
                     }
                 } else |_| {}
@@ -668,6 +694,16 @@ pub const RecursiveResolver = struct {
         }
 
         return error.NoResponse;
+    }
+
+    /// Whether the question of `response` repeats `query_name` with the same
+    /// letter case (0x20). False if there is no question.
+    fn hasQnameCase(response: []const u8, query_name: []const u8) bool {
+        const header = Header.parse(response) catch return false;
+        if (header.qdcount == 0) return false;
+        var buf: [name_mod.max_name_length]u8 = undefined;
+        const name = name_mod.extractQnameBuf(&buf, response) catch return false;
+        return name_mod.verifyCase0x20(query_name, name);
     }
 
     /// Send a single query to a server.
@@ -679,9 +715,9 @@ pub const RecursiveResolver = struct {
     /// not perform explicit port randomization itself. Deployments on legacy or
     /// embedded systems should verify that the OS provides adequate port entropy
     /// to mitigate DNS cache poisoning attacks (RFC 5452 Section 3).
-    fn sendQuery(self: *Self, query: []const u8, server: ServerAddress) ![]u8 {
+    fn sendQuery(self: *Self, query: []const u8, server: ServerAddress, timeout_ms: u32) ![]u8 {
         if (builtin.is_test) {
-            if (test_responder) |respond| return respond(query, self.allocator);
+            if (test_responder) |respond| return respond(query, server, self.allocator);
         }
 
         const sock = try net.socket(
@@ -700,7 +736,7 @@ pub const RecursiveResolver = struct {
         while (true) {
             // Wait only for what is left of the timeout, so that discarded
             // datagrams do not extend it.
-            const remaining_ms = @as(i64, self.config.timeout_ms) - (timeMilli() - start_ms);
+            const remaining_ms = @as(i64, timeout_ms) - (timeMilli() - start_ms);
             if (remaining_ms <= 0) return error.Timeout;
             const timeout = std.os.linux.timeval{
                 .sec = @intCast(@divTrunc(remaining_ms, 1000)),
@@ -742,7 +778,14 @@ pub const RecursiveResolver = struct {
         address: ServerAddress,
     };
 
-    /// Extract referral information from a response.
+    /// Extract referral information from a response to a question for
+    /// `query_name`, sent to a server of `zone_name`. Null if it has none.
+    ///
+    /// SECURITY (A7, #296): only a delegation that leads towards the name is
+    /// followed: its zone lies below `zone_name` and contains `query_name`.
+    /// Other NS records are ignored if they are about `zone_name` itself, and
+    /// otherwise give error.OutOfBailiwickReferral.
+    ///
     /// Iterates the additional section exactly once (O(authority + additional))
     /// rather than once per NS record (O(authority * additional)).
     /// Maximum NS records accepted from a single referral's authority section.
@@ -750,7 +793,7 @@ pub const RecursiveResolver = struct {
     /// #214); far above any legitimate delegation (root has 13).
     const max_referral_ns_records: usize = 64;
 
-    fn extractReferral(self: *Self, response: []const u8, msg: Message) !?Referral {
+    fn extractReferral(self: *Self, response: []const u8, msg: Message, query_name: []const u8, zone_name: []const u8) !?Referral {
         var ns_names: std.ArrayList([]const u8) = .empty;
         defer ns_names.deinit(self.allocator);
         // PF-NEW-23: Pre-allocate for typical NS delegation (2-6 records)
@@ -763,15 +806,26 @@ pub const RecursiveResolver = struct {
         // PF-NEW-07: Use a stack buffer for the zone name during iteration.
         // The zone name is only needed for isSubdomainOf comparisons until
         // we dupe it into the final Referral at the end.
-        var zone_buf: [256]u8 = undefined;
+        var zone_buf: [name_mod.max_name_length]u8 = undefined;
         var zone_str: ?[]const u8 = null; // slice into zone_buf (not heap-allocated)
+        var out_of_bailiwick = false;
 
         // Get NS records from authority section
         var auth_iter = msg.authority();
         while (try auth_iter.next()) |rr| {
-            if (rr.rtype == .ns) {
-                if (zone_str == null) {
-                    zone_str = try rr.name.toStringBuf(&zone_buf, response);
+            if (rr.rtype == .ns and rr.class == .in) {
+                var owner_buf: [name_mod.max_name_length]u8 = undefined;
+                const owner = try nameText(rr.name, &owner_buf, response);
+                if (zone_str) |chosen| {
+                    if (!dnsNamesEqual(owner, chosen)) continue;
+                } else {
+                    if (dnsNamesEqual(owner, zone_name)) continue;
+                    if (!isSubdomainOf(owner, zone_name) or !isSubdomainOf(query_name, owner)) {
+                        out_of_bailiwick = true;
+                        continue;
+                    }
+                    @memcpy(zone_buf[0..owner.len], owner);
+                    zone_str = zone_buf[0..owner.len];
                 }
 
                 // PF-NEW-35 (#214): cap NS records per referral. A legitimate
@@ -785,14 +839,14 @@ pub const RecursiveResolver = struct {
                 // PF-NEW-14: Use stack buffer + dupe instead of toString's
                 // internal ArrayList to avoid an intermediate heap allocation.
                 var ns_buf: [name_mod.max_name_length]u8 = undefined;
-                const ns_str = try ns_name.toStringBuf(&ns_buf, response);
+                const ns_str = try nameText(ns_name, &ns_buf, response);
                 try ns_names.ensureUnusedCapacity(self.allocator, 1);
                 ns_names.appendAssumeCapacity(try self.allocator.dupe(u8, ns_str));
             }
         }
 
         if (ns_names.items.len == 0) {
-            return null;
+            return if (out_of_bailiwick) error.OutOfBailiwickReferral else null;
         }
 
         // Build server info array up front so glue can be matched inline
@@ -813,7 +867,7 @@ pub const RecursiveResolver = struct {
         // to inject forged addresses for unrelated domains.
         var add_iter = msg.additional();
         while (try add_iter.next()) |add_rr| {
-            if (add_rr.rtype == .a) {
+            if (add_rr.rtype == .a and add_rr.class == .in) {
                 // PF-NEW-09: Use stack buffer instead of heap allocation.
                 // The name is only needed for bailiwick and NS name comparisons.
                 var glue_buf: [256]u8 = undefined;
@@ -878,6 +932,7 @@ pub const RecursiveResolver = struct {
             .query_count = parent_state.query_count,
             .current_zone = ".",
             .cname_chain = .empty,
+            .deadline_ms = parent_state.deadline_ms,
         };
         defer child_state.deinit(self.allocator);
         // Propagate the child's query_count back to the parent, also when the
@@ -897,8 +952,10 @@ pub const RecursiveResolver = struct {
         if (result.answer) |answer| {
             const msg = Message.parse(answer) catch return null;
             var ans_iter = msg.answers();
+            var questions = msg.questions();
+            const question = (questions.next() catch null) orelse return null;
             while (ans_iter.next() catch null) |rr| {
-                if (rr.rtype == .a) {
+                if (rr.rtype == .a and rr.class == .in and rr.name.eql(question.qname, answer, answer)) {
                     const addr = rr.parseA() catch continue;
                     // Use stack buffer instead of heap allocation for IPv4 string (PF-20).
                     // IPv4 addresses are at most 15 chars ("255.255.255.255").
@@ -917,21 +974,21 @@ pub const RecursiveResolver = struct {
         return null;
     }
 
-    /// Cache a successful response
+    /// Cache the answer records of a successful response. Only those of the name
+    /// asked belong to the answer.
     fn cacheResponse(self: *Self, response: []const u8, msg: Message) !void {
         var q_iter = msg.questions();
         const q = (try q_iter.next()) orelse return;
 
         // Use stack buffer instead of heap allocation for question name (PF-29).
         // DNS names are at most 253 chars; 256-byte buffer always suffices.
-        var qname_buf: [256]u8 = undefined;
-        const qname = q.qname.toStringBuf(&qname_buf, msg.data) catch return;
+        var qname_buf: [name_mod.max_name_length]u8 = undefined;
+        const qname = try nameText(q.qname, &qname_buf, msg.data);
 
         var ans_iter = msg.answers();
-        var rr_name_buf: [256]u8 = undefined;
         while (try ans_iter.next()) |rr| {
-            const name_str = try rr.name.toStringBuf(&rr_name_buf, response);
-            try self.cache.putRecordWithBailiwick(name_str, rr.rtype, rr.class, rr.rdata, rr.ttl, qname);
+            if (rr.class != .in or !rr.name.eql(q.qname, response, response)) continue;
+            try self.cache.putRecord(qname, rr.rtype, rr.class, rr.rdata, rr.ttl);
         }
     }
 
@@ -1313,6 +1370,34 @@ fn ownerWithinAnyAnchorZone(
     return false;
 }
 
+/// The form in which the resolver keeps names, which is also the one that
+/// Name.toStringBuf writes: no trailing dot, and "." for the root.
+fn normalizeName(name: []const u8) error{InvalidName}![]const u8 {
+    if (name.len == 0 or std.mem.eql(u8, name, ".")) return ".";
+    const trimmed = if (name[name.len - 1] == '.') name[0 .. name.len - 1] else name;
+    var labels = std.mem.splitScalar(u8, trimmed, '.');
+    while (labels.next()) |label| {
+        if (label.len == 0) return error.InvalidName;
+    }
+    return trimmed;
+}
+
+/// Number of labels of a normalized name, not counting the root.
+fn labelCount(name: []const u8) usize {
+    if (std.mem.eql(u8, name, ".")) return 0;
+    return std.mem.count(u8, name, ".") + 1;
+}
+
+/// Dotted form of a name from a message. A label that contains a dot has no
+/// unique dotted form and is an error.
+fn nameText(name: Name, buf: []u8, message: []const u8) ![]const u8 {
+    var labels = Name.LabelIterator.init(name, message);
+    while (try labels.next()) |label| {
+        if (std.mem.indexOfScalar(u8, label, '.') != null) return error.InvalidName;
+    }
+    return name.toStringBuf(buf, message);
+}
+
 /// Case-insensitive DNS name equality on dotted strings, tolerant of a
 /// trailing dot on either side (RFC 4343).
 fn dnsNamesEqual(a: []const u8, b: []const u8) bool {
@@ -1365,6 +1450,16 @@ const ResolutionState = struct {
     current_zone: []const u8,
     cname_chain: std.ArrayList([]const u8),
     last_query_name: ?[]const u8 = null,
+    /// Time at which the whole resolution ends; null means no limit.
+    deadline_ms: ?i64 = null,
+
+    /// Time for one query: `timeout_ms`, or less if the resolution ends before.
+    fn queryTimeout(self: *const ResolutionState, timeout_ms: u32) error{Timeout}!u32 {
+        const deadline = self.deadline_ms orelse return timeout_ms;
+        const remaining = deadline - timeMilli();
+        if (remaining <= 0) return error.Timeout;
+        return @intCast(@min(remaining, timeout_ms));
+    }
 
     /// Free all owned memory in this resolution state.
     /// Cleans up cname_chain entries, the chain list itself, and last_query_name.
@@ -2510,7 +2605,7 @@ test "PF-NEW-02: Referral.deinit with single server and address" {
 /// Test responder: every NS query gets a referral for the queried name with
 /// one in-zone glue address. For type A, names starting with "w" are an alias
 /// of "b.test" and all others have the address 127.0.0.1.
-fn respondWithReferrals(query: []const u8, allocator: std.mem.Allocator) error{OutOfMemory}![]u8 {
+fn respondWithReferrals(query: []const u8, _: ServerAddress, allocator: std.mem.Allocator) error{OutOfMemory}![]u8 {
     const referral = "\xc0\x0c\x00\x02\x00\x01\x00\x00\x00\x3c\x00\x06\x03ns1\xc0\x0c" ++
         "\x03ns1\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x7f\x00\x00\x01";
     const alias = "\xc0\x0c\x00\x05\x00\x01\x00\x00\x00\x3c\x00\x08\x01b\x04test\x00";
@@ -2568,7 +2663,7 @@ var test_query_count: usize = 0;
 
 /// Test responder: NS queries for "test" get a referral to 16 servers without
 /// glue under "y". Queries under "y" get SERVFAIL.
-fn respondGlueless(query: []const u8, allocator: std.mem.Allocator) error{OutOfMemory}![]u8 {
+fn respondGlueless(query: []const u8, _: ServerAddress, allocator: std.mem.Allocator) error{OutOfMemory}![]u8 {
     test_query_count += 1;
     if (std.ascii.toLower(query[query.len - 6]) == 'y') {
         const resp = try allocator.dupe(u8, query);
@@ -2585,15 +2680,15 @@ fn respondGlueless(query: []const u8, allocator: std.mem.Allocator) error{OutOfM
 
 /// Like respondGlueless, but queries under "y" get a reply that is ignored
 /// because its ID is wrong.
-fn respondGluelessWrongId(query: []const u8, allocator: std.mem.Allocator) error{OutOfMemory}![]u8 {
-    const resp = try respondGlueless(query, allocator);
+fn respondGluelessWrongId(query: []const u8, server: ServerAddress, allocator: std.mem.Allocator) error{OutOfMemory}![]u8 {
+    const resp = try respondGlueless(query, server, allocator);
     if (std.ascii.toLower(query[query.len - 6]) == 'y') resp[0] ^= 0xff;
     return resp;
 }
 
 test "SONNY-8428: failed name server lookups count against max_queries" {
     defer test_responder = null;
-    for ([_]*const fn ([]const u8, std.mem.Allocator) error{OutOfMemory}![]u8{
+    for ([_]*const TestResponder{
         respondGlueless,
         respondGluelessWrongId,
     }) |responder| {
@@ -2628,8 +2723,195 @@ test "SONNY-8428: RecursiveResolver waits for the reply that matches its query" 
 
     var buf: [message_mod.max_query_size]u8 = undefined;
     const query = try message_mod.buildQueryBuf(&buf, 0x1234, "example.com", .a, .in, true, false);
-    const response = try resolver.sendQuery(query, .{ .address = server.address });
+    const response = try resolver.sendQuery(query, .{ .address = server.address }, 5000);
     defer allocator.free(response);
     try std.testing.expectEqualSlices(u8, "\x12\x34\x81\x00", response[0..4]);
     try std.testing.expectEqualStrings("Example", response[13..20]);
+}
+
+/// One prepared reply of `respondFromTable`. `records` holds the answer
+/// records, then the authority records; names may point to the question name
+/// (offset 12).
+const TestReply = struct {
+    name: []const u8,
+    qtype: Type,
+    rcode: u4 = 0,
+    ancount: u8 = 0,
+    nscount: u8 = 0,
+    records: []const u8 = "",
+};
+
+/// Replies of `respondFromTable`, and the names it was asked for.
+var test_replies: []const TestReply = &.{};
+var test_asked: [128]struct { name: [255]u8, len: usize, qtype: Type } = undefined;
+
+/// SOA of the root zone.
+const test_soa = "\x00\x00\x06\x00\x01\x00\x00\x00\x3c\x00\x16\x00\x00" ++ "\x00\x00\x00\x01" ** 5;
+/// A record of the question name.
+const test_address = "\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x7f\x00\x00\x01";
+
+/// Test responder: one server that knows every zone. A question that is not in
+/// `test_replies` gets an empty reply with the SOA of the root.
+fn respondFromTable(query: []const u8, _: ServerAddress, allocator: std.mem.Allocator) error{OutOfMemory}![]u8 {
+    var buf: [255]u8 = undefined;
+    const question = question_mod.Question.parse(query, 12) catch unreachable;
+    const name = question.qname.toStringBuf(&buf, query) catch unreachable;
+    if (test_query_count < test_asked.len) {
+        const asked = &test_asked[test_query_count];
+        asked.* = .{ .name = undefined, .len = name.len, .qtype = question.qtype };
+        _ = std.ascii.lowerString(&asked.name, name);
+    }
+    test_query_count += 1;
+
+    var reply = TestReply{ .name = "", .qtype = .a, .nscount = 1, .records = test_soa };
+    for (test_replies) |candidate| {
+        if (candidate.qtype == question.qtype and std.ascii.eqlIgnoreCase(candidate.name, name)) reply = candidate;
+    }
+    const resp = try std.mem.concat(allocator, u8, &.{ query[0 .. 12 + question.wire_length], reply.records });
+    resp[2] = 0x84; // QR=1, AA=1
+    resp[3] = reply.rcode;
+    resp[7] = reply.ancount;
+    resp[9] = reply.nscount;
+    resp[11] = 0;
+    return resp;
+}
+
+fn testWasAsked(name: []const u8, qtype: Type) bool {
+    for (test_asked[0..@min(test_query_count, test_asked.len)]) |asked| {
+        if (asked.qtype == qtype and std.mem.eql(u8, asked.name[0..asked.len], name)) return true;
+    }
+    return false;
+}
+
+/// Resolve with `respondFromTable`; returns the status only.
+fn resolveFromTable(config: RecursiveConfig, replies: []const TestReply, name: []const u8, qtype: Type) !ResolveStatus {
+    test_replies = replies;
+    test_query_count = 0;
+    test_responder = respondFromTable;
+    defer test_responder = null;
+    var resolver = try RecursiveResolver.init(std.testing.allocator, config);
+    defer resolver.deinit();
+    const result = try resolver.resolve(name, qtype);
+    defer if (result.answer) |answer| std.testing.allocator.free(answer);
+    return result.status;
+}
+
+test "SONNY-8428: an empty reply to a shortened name does not end the resolution" {
+    const replies = [_]TestReply{
+        .{ .name = "a.b.example.com", .qtype = .a, .ancount = 1, .records = test_address },
+        .{ .name = "_sip._tcp.example.com", .qtype = .srv, .ancount = 1, .records = "\xc0\x0c\x00\x21\x00\x01\x00\x00\x00\x3c\x00\x07\x00\x00\x00\x00\x00\x05\x00" },
+    };
+    try std.testing.expectEqual(ResolveStatus.success, try resolveFromTable(.{}, &replies, "a.b.example.com", .a));
+    try std.testing.expectEqual(ResolveStatus.success, try resolveFromTable(.{}, &replies, "_sip._tcp.example.com", .srv));
+    // For the full name it does.
+    try std.testing.expectEqual(ResolveStatus.nodata, try resolveFromTable(.{}, &replies, "a.b.example.com", .aaaa));
+    try std.testing.expectEqual(ResolveStatus.nodata, try resolveFromTable(.{}, &replies, "b.example.com", .a));
+}
+
+test "SONNY-8428: names with many labels are resolved" {
+    const name = "1." ** 32 ++ "ip6.arpa";
+    const replies = [_]TestReply{.{ .name = name, .qtype = .ptr, .ancount = 1, .records = "\xc0\x0c\x00\x0c\x00\x01\x00\x00\x00\x3c\x00\x03\x01h\x00" }};
+    try std.testing.expectEqual(ResolveStatus.success, try resolveFromTable(.{}, &replies, name, .ptr));
+    try std.testing.expect(test_query_count < 16);
+}
+
+test "SONNY-8428: an alias found for a shortened name is not followed" {
+    const replies = [_]TestReply{
+        .{ .name = "com", .qtype = .ns },
+        .{ .name = "example.com", .qtype = .ns },
+        .{ .name = "foo.example.com", .qtype = .ns, .ancount = 1, .records = "\xc0\x0c\x00\x05\x00\x01\x00\x00\x00\x3c\x00\x07\x05other\x00" },
+        .{ .name = "www.foo.example.com", .qtype = .a, .ancount = 1, .records = test_address },
+        .{ .name = "other", .qtype = .a, .ancount = 1, .records = test_address },
+    };
+    try std.testing.expectEqual(ResolveStatus.success, try resolveFromTable(.{}, &replies, "www.foo.example.com", .a));
+    try std.testing.expect(testWasAsked("www.foo.example.com", .a));
+    try std.testing.expect(!testWasAsked("other", .a));
+}
+
+test "SONNY-8428: only records of the queried name and class are an answer" {
+    const other_owner = "\x05other\x00\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x7f\x00\x00\x01";
+    const parent_ns = "\xc0\x14\x00\x02\x00\x01\x00\x00\x00\x3c\x00\x04\x02ns\x00";
+    const other_class = "\xc0\x0c\x00\x01\x00\x03\x00\x00\x00\x3c\x00\x04\x7f\x00\x00\x01";
+    const other_alias = "\x05other\x00\x00\x05\x00\x01\x00\x00\x00\x3c\x00\x08\x06target\x00";
+    for ([_]TestReply{
+        .{ .name = "example.co.uk", .qtype = .a, .ancount = 1, .records = other_owner },
+        .{ .name = "example.co.uk", .qtype = .ns, .ancount = 1, .records = parent_ns },
+        .{ .name = "example.co.uk", .qtype = .a, .ancount = 1, .records = other_class },
+        .{ .name = "example.co.uk", .qtype = .a, .ancount = 1, .records = other_alias },
+    }) |reply| {
+        for ([_]bool{ true, false }) |minimize| {
+            const config = RecursiveConfig{ .qname_minimization = minimize };
+            if (resolveFromTable(config, &.{reply}, "example.co.uk", reply.qtype)) |status| {
+                try std.testing.expect(status != .success);
+            } else |_| {}
+            try std.testing.expect(!testWasAsked("target", .a));
+        }
+    }
+}
+
+test "SONNY-8428: a trailing dot and the root name are accepted" {
+    const replies = [_]TestReply{
+        .{ .name = "com", .qtype = .ns },
+        .{ .name = "example.com", .qtype = .a, .ancount = 1, .records = test_address },
+        .{ .name = ".", .qtype = .ns, .ancount = 1, .records = "\x00\x00\x02\x00\x01\x00\x00\x00\x3c\x00\x04\x02ns\x00" },
+    };
+    try std.testing.expectEqual(ResolveStatus.success, try resolveFromTable(.{}, &replies, "example.com.", .a));
+    try std.testing.expectEqual(ResolveStatus.success, try resolveFromTable(.{}, &replies, ".", .ns));
+    try std.testing.expectEqual(@as(usize, 1), test_query_count);
+    try std.testing.expectError(error.InvalidName, resolveFromTable(.{}, &replies, "example..com", .a));
+}
+
+/// Like respondFromTable, but the first two root servers fail.
+fn respondThirdServer(query: []const u8, server: ServerAddress, allocator: std.mem.Allocator) error{OutOfMemory}![]u8 {
+    const resp = try respondFromTable(query, server, allocator);
+    for ([_][]const u8{ RootServers.a, RootServers.b }) |ip| {
+        const failing = ServerAddress.fromIpv4(ip, types_mod.dns_port) catch unreachable;
+        if (net.Address.eql(server.address, failing.address)) resp[3] = 2; // SERVFAIL
+    }
+    return resp;
+}
+
+test "SONNY-8428: a failed query goes to the next server" {
+    const allocator = std.testing.allocator;
+    test_replies = &.{.{ .name = "www.example.com", .qtype = .a, .ancount = 1, .records = test_address }};
+    test_responder = respondThirdServer;
+    defer test_responder = null;
+
+    {
+        test_query_count = 0;
+        var resolver = try RecursiveResolver.init(allocator, .{ .max_server_attempts = 3 });
+        defer resolver.deinit();
+        const result = try resolver.resolve("www.example.com", .a);
+        defer allocator.free(result.answer.?);
+        try std.testing.expectEqual(ResolveStatus.success, result.status);
+        // The two failing servers are not asked again.
+        try std.testing.expectEqual(@as(usize, 5), test_query_count);
+    }
+
+    // With two attempts no server is left, and the failure is reported.
+    test_query_count = 0;
+    var resolver = try RecursiveResolver.init(allocator, .{});
+    defer resolver.deinit();
+    const result = try resolver.resolve("www.example.com", .a);
+    defer allocator.free(result.answer.?);
+    try std.testing.expectEqual(ResolveStatus.servfail, result.status);
+    try std.testing.expectEqual(@as(usize, 2), test_query_count);
+}
+
+/// Like respondFromTable, but every reply takes a few milliseconds.
+fn respondSlowly(query: []const u8, server: ServerAddress, allocator: std.mem.Allocator) error{OutOfMemory}![]u8 {
+    const start_ms = timeMilli();
+    while (timeMilli() - start_ms < 3) std.atomic.spinLoopHint();
+    return respondFromTable(query, server, allocator);
+}
+
+test "SONNY-8428: total_timeout_ms limits the whole resolution" {
+    test_replies = &.{};
+    test_query_count = 0;
+    test_responder = respondSlowly;
+    defer test_responder = null;
+    var resolver = try RecursiveResolver.init(std.testing.allocator, .{ .total_timeout_ms = 2 });
+    defer resolver.deinit();
+    try std.testing.expectError(error.Timeout, resolver.resolve("a.b.c.example.com", .a));
+    try std.testing.expectEqual(@as(usize, 1), test_query_count);
 }

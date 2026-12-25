@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Memory ownership, cleanup and input checks in the resolvers, transports, zone transfer, cache, connection pool, TSIG and zone file parsers. The caches keep at most 100 records per name and type. The connection pool now gives each connection to one caller at a time, so `max_connections_per_server` also limits concurrent callers (SONNY-8428).
 - Parallel functions process every item, also when the pool takes only a part (SONNY-8428).
+- The recursive resolver judges a reply by the class and owner of its records and by the name just asked; replies to shortened names only lead to the next label. Failed queries go to the next server, and `RecursiveConfig.total_timeout_ms` (default 30 s) limits a whole resolution. Names with a trailing dot and the root name are accepted (SONNY-8428).
 
 ## [0.1.31] - 2026-12-21
 

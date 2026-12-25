@@ -743,7 +743,8 @@ pub inline fn verifyCase0x20(query_name: []const u8, response_name: []const u8) 
 
 /// Extract the QNAME from a DNS message into a caller-provided buffer (for 0x20 verification).
 /// Avoids heap allocation -- DNS names are at most 253 chars, so a `[max_name_length]u8`
-/// stack buffer always suffices.  Returns a slice of `buf` containing the dotted QNAME.
+/// stack buffer always suffices.  Returns a slice of `buf` containing the dotted QNAME,
+/// which is "." for the root as in Name.toStringBuf.
 pub fn extractQnameBuf(buf: []u8, message: []const u8) ![]const u8 {
     if (message.len < 12) {
         return error.MessageTooShort;
@@ -787,6 +788,11 @@ pub fn extractQnameBuf(buf: []u8, message: []const u8) ![]const u8 {
         pos += 1 + len_byte;
     }
 
+    if (out_pos == 0) {
+        if (buf.len == 0) return error.NameTooLong;
+        buf[0] = '.';
+        out_pos = 1;
+    }
     return buf[0..out_pos];
 }
 
