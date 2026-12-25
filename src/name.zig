@@ -342,6 +342,8 @@ pub const Name = struct {
             pos += 1 + label_len;
         }
 
+        if (pos >= data.len) return error.UnexpectedEnd;
+
         const end_offset = if (first_pointer_pos) |p| p + 2 else offset + wire_len;
 
         return Self{
@@ -1813,4 +1815,12 @@ test "SEC-SCAN-07: parent rejects forward compression pointer chain" {
 
     const result = name.parent(allocator, &msg);
     try std.testing.expectError(error.ForwardPointer, result);
+}
+
+test "SONNY-8428: a name without its end is an error" {
+    for ([_][]const u8{ "\x02ab", "\x02ab\x01c" }) |data| {
+        try std.testing.expectError(error.UnexpectedEnd, Name.parse(data, 0));
+    }
+    const root = try Name.parse("\x00", 0);
+    try std.testing.expectEqual(@as(usize, 1), root.wire_length);
 }

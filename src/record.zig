@@ -119,6 +119,14 @@ pub const ResourceRecord = struct {
         return result;
     }
 
+    /// The name at `offset` in the RDATA. It may point to other parts of the
+    /// message, but its own bytes end within the RDATA.
+    fn nameInRdata(self: Self, full_message: []const u8, offset: usize) !Name {
+        const start = try self.rdataOffset(full_message, offset);
+        const end = try self.rdataOffset(full_message, self.rdata.len);
+        return Name.parse(full_message[0..end], start);
+    }
+
     /// Parse a resource record from wire format
     pub fn parse(data: []const u8, offset: usize) !Self {
         if (offset >= data.len) {
@@ -225,7 +233,7 @@ pub const ResourceRecord = struct {
             else => return error.WrongRecordType,
         }
 
-        return Name.parse(full_message, try self.rdataOffset(full_message, 0));
+        return self.nameInRdata(full_message, 0);
     }
 
     /// Parse RDATA as MX record
@@ -245,7 +253,7 @@ pub const ResourceRecord = struct {
         const preference = std.mem.readInt(u16, self.rdata[0..2], .big);
 
         // Parse the exchange name (starts after 2-byte preference field)
-        const exchange = try Name.parse(full_message, try self.rdataOffset(full_message, 2));
+        const exchange = try self.nameInRdata(full_message, 2);
 
         return MxData{
             .preference = preference,
@@ -269,26 +277,22 @@ pub const ResourceRecord = struct {
             return error.WrongRecordType;
         }
 
-        var offset = try self.rdataOffset(full_message, 0);
-
-        const mname = try Name.parse(full_message, offset);
-        offset += mname.wire_length;
-
-        const rname = try Name.parse(full_message, offset);
-        offset += rname.wire_length;
-
-        if (offset + 20 > full_message.len) {
+        const mname = try self.nameInRdata(full_message, 0);
+        const rname = try self.nameInRdata(full_message, mname.wire_length);
+        const offset = mname.wire_length + rname.wire_length;
+        if (offset + 20 > self.rdata.len) {
             return error.UnexpectedEnd;
         }
+        const numbers = self.rdata[offset..][0..20];
 
         return SoaData{
             .mname = mname,
             .rname = rname,
-            .serial = std.mem.readInt(u32, full_message[offset..][0..4], .big),
-            .refresh = std.mem.readInt(u32, full_message[offset + 4 ..][0..4], .big),
-            .retry = std.mem.readInt(u32, full_message[offset + 8 ..][0..4], .big),
-            .expire = std.mem.readInt(u32, full_message[offset + 12 ..][0..4], .big),
-            .minimum = std.mem.readInt(u32, full_message[offset + 16 ..][0..4], .big),
+            .serial = std.mem.readInt(u32, numbers[0..4], .big),
+            .refresh = std.mem.readInt(u32, numbers[4..8], .big),
+            .retry = std.mem.readInt(u32, numbers[8..12], .big),
+            .expire = std.mem.readInt(u32, numbers[12..16], .big),
+            .minimum = std.mem.readInt(u32, numbers[16..20], .big),
         };
     }
 
@@ -402,7 +406,7 @@ pub const ResourceRecord = struct {
         const port = std.mem.readInt(u16, self.rdata[4..6], .big);
 
         // Parse the target name (starts after 6-byte priority/weight/port fields)
-        const target = try Name.parse(full_message, try self.rdataOffset(full_message, 6));
+        const target = try self.nameInRdata(full_message, 6);
 
         return SrvData{
             .priority = priority,
@@ -615,7 +619,7 @@ pub const ResourceRecord = struct {
         // Parse the target name (starts after 2-byte priority field)
         const target_offset = try self.rdataOffset(full_message, 2);
 
-        const target = try Name.parse(full_message, target_offset);
+        const target = try self.nameInRdata(full_message, 2);
 
         const params_start = 2 + target.wire_length;
         const params_data = if (params_start < self.rdlength)
@@ -943,7 +947,7 @@ pub const ResourceRecord = struct {
         const key_tag = std.mem.readInt(u16, self.rdata[16..18], .big);
 
         // Parse signer's name (starts after 18-byte fixed fields)
-        const signer = try Name.parse(full_message, try self.rdataOffset(full_message, 18));
+        const signer = try self.nameInRdata(full_message, 18);
         const sig_offset = 18 + signer.wire_length;
 
         if (sig_offset > self.rdlength) {
@@ -1024,7 +1028,7 @@ pub const ResourceRecord = struct {
             return error.InvalidRdataLength;
         }
 
-        const next_domain = try Name.parse(full_message, try self.rdataOffset(full_message, 0));
+        const next_domain = try self.nameInRdata(full_message, 0);
 
         const bitmap_start = next_domain.wire_length;
         const type_bitmaps = if (bitmap_start < self.rdlength)
@@ -1400,8 +1404,8 @@ test "ResourceRecord.parseSRV" {
         // TTL: 3600
         0x00, 0x00,
         0x0E, 0x10,
-        // RDLENGTH: 22
-        0x00, 0x16,
+        // RDLENGTH: 26
+        0x00, 0x1A,
         // Priority: 10
         0x00, 0x0A,
         // Weight: 20
@@ -1626,8 +1630,8 @@ test "ResourceRecord.parseSVCB alias mode" {
         // TTL: 3600
         0x00,
         0x00, 0x0E, 0x10,
-        // RDLENGTH: 21
-        0x00, 0x15,
+        // RDLENGTH: 22
+        0x00, 0x16,
         // Priority: 0 (alias mode)
         0x00,
         0x00,
@@ -2079,4 +2083,54 @@ test "SONNY-8428: RrsigData.isValid uses serial number arithmetic" {
     rrsig.sig_inception = 200;
     rrsig.sig_expiration = 100;
     for ([_]u32{ 50, 100, 150, 200, 250 }) |now| try std.testing.expect(!rrsig.isValid(now));
+}
+
+test "SONNY-8428: names in the RDATA end within it" {
+    // Each RDATA ends within the name "ab.", which the rest of the message
+    // completes, together with the data that may follow a name.
+    const cases = [_]struct { Type, []const u8 }{
+        .{ .ns, "" },
+        .{ .mx, "\x00\x0a" },
+        .{ .soa, "\x00" },
+        .{ .srv, "\x00\x01\x00\x01\x00\x35" },
+        .{ .svcb, "\x00\x01" },
+        .{ .rrsig, "\x00\x01\x08\x01" ++ "\x00" ** 14 },
+        .{ .nsec, "" },
+    };
+    for (cases) |case| {
+        const rtype, const prefix = case;
+        var message: [128]u8 = @splat(0);
+        @memcpy(message[11..][0..prefix.len], prefix);
+        @memcpy(message[11 + prefix.len ..][0..4], "\x02ab\x00");
+        std.mem.writeInt(u16, message[1..3], rtype.toInt(), .big);
+        // Only the length, a part of the label, all but the end
+        for ([_]usize{ 1, 2, 3 }) |part| {
+            std.mem.writeInt(u16, message[9..11], @intCast(prefix.len + part), .big);
+            const rr = try ResourceRecord.parse(&message, 0);
+            const accepted = switch (rtype) {
+                .ns => if (rr.parseName(&message)) |_| true else |_| false,
+                .mx => if (rr.parseMX(&message)) |_| true else |_| false,
+                .soa => if (rr.parseSOA(&message)) |_| true else |_| false,
+                .srv => if (rr.parseSRV(&message)) |_| true else |_| false,
+                .svcb => if (rr.parseSVCB(&message)) |_| true else |_| false,
+                .rrsig => if (rr.parseRRSIG(&message)) |_| true else |_| false,
+                .nsec => if (rr.parseNSEC(&message)) |_| true else |_| false,
+                else => unreachable,
+            };
+            errdefer std.debug.print("{s}, {d} bytes of the name\n", .{ @tagName(rtype), part });
+            try std.testing.expect(!accepted);
+            // SVCB has no compressed names (RFC 9460), so expandRdata copies it.
+            if (rtype != .svcb and rtype != .nsec) {
+                try std.testing.expectError(error.InvalidRdata, rr.expandRdata(std.testing.allocator, &message, .keep));
+            }
+        }
+    }
+
+    // The numbers of a SOA are part of its RDATA, too.
+    var soa: [64]u8 = @splat(0);
+    soa[2] = @intFromEnum(Type.soa);
+    soa[10] = 21;
+    try std.testing.expectError(error.UnexpectedEnd, (try ResourceRecord.parse(&soa, 0)).parseSOA(&soa));
+    soa[10] = 22;
+    _ = try (try ResourceRecord.parse(&soa, 0)).parseSOA(&soa);
 }
