@@ -266,20 +266,16 @@ Shared name parsing for security modules:
 
 ### DNSSEC (`src/resolver/dnssec.zig`)
 
-> ⚠️ **Not wired into resolution.** The validator below is a standalone module
-> with no callers in `recursive.zig`/`stub.zig`/`client.zig`, and outgoing
-> queries do not set the EDNS DO bit. Resolved answers are therefore **not**
-> DNSSEC-validated and the validator must not be relied on for an integrity
-> guarantee. Tracked by [#207](https://gitlab.com/devnw/zig/dns/-/issues/207)
-> (wiring) and [#255](https://gitlab.com/devnw/zig/dns/-/issues/255).
+`RecursiveResolver` uses it with `RecursiveConfig.dnssec = true`; see
+[SECURITY.md](SECURITY.md#dnssec-considerations). `src/recursive_dnssec.zig`
+builds the chain of trust and looks up the DS and DNSKEY records for it.
 
 DNSSEC validation primitives (RFC 4033/4034/4035):
 
 - RRSIG signature verification (Ed25519, ECDSA P-256/P-384)
 - DS record validation (SHA-1/SHA-256/SHA-384 digests)
-- NSEC/NSEC3 authenticated denial of existence
-- Chain-of-trust validation from root to leaf
-- RSA algorithms (8/10/5) return UnsupportedAlgorithm (requires external crypto library)
+- NSEC/NSEC3 authenticated denial of existence (`src/resolver/denial.zig`)
+- RSA/SHA-256 and RSA/SHA-512 signatures; RSA/SHA-1 returns UnsupportedAlgorithm
 
 ### Zone Transfer (`src/resolver/zone_transfer.zig`)
 

@@ -57,11 +57,11 @@ This document tracks zigdns implementation status for relevant DNS RFCs.
 **Status: Complete (Ed25519/ECDSA/RSA-SHA256/RSA-SHA512; RSA-SHA1 deprecated, not implemented)**
 
 The validator is wired into the recursive resolution path (GAP-0839/#207):
-when `dnssec = true` and trust anchors are configured, final answer RRsets are
-validated pre-cache (bogus answers fail closed). Outgoing queries set the EDNS
-DO bit when `dnssec = true` (GAP-0840/#255). Scope notes: CNAME intermediate
-hops and NSEC/NSEC3 denial-of-existence are not yet validated in-path; full
-iterative DS-walk is future work (see `RecursiveConfig.dnssec_strict` docs).
+when `dnssec = true` and trust anchors are configured, answers, aliases and
+denials of existence are validated along the chain of trust before they are
+cached or returned. Outgoing queries set the EDNS DO bit when `dnssec = true`
+(GAP-0840/#255). Limits: see `RecursiveConfig.dnssec_strict`; trust anchors are
+not updated automatically (RFC 5011).
 
 ### RFC 4034 - Resource Records for DNSSEC
 
@@ -116,7 +116,7 @@ intentionally unsupported.
 | OPT pseudo-RR | Complete | Parsing and encoding |
 | UDP payload size | Complete | Default 4096, negotiable |
 | Extended RCODE | Complete | 12-bit RCODE support |
-| DNSSEC OK (DO) | Not wired | OPT-record machinery exists, but resolver queries do not set the DO bit (#207) |
+| DNSSEC OK (DO) | Complete | Set by the recursive resolver when `dnssec = true` |
 | Option iteration | Complete | Generic option parsing |
 
 ### RFC 7871 - Client Subnet in DNS Queries

@@ -20,6 +20,7 @@ const question_mod = @import("question");
 const record_mod = @import("record");
 const dns_cache_mod = @import("dns_cache");
 const dnssec_mod = @import("dnssec");
+const chain_mod = @import("recursive_dnssec.zig");
 const clock_mod = @import("clock");
 const random_mod = @import("random");
 const stub_mod = @import("stub");
@@ -101,29 +102,24 @@ pub const RecursiveConfig = struct {
     /// Cache size (number of entries)
     cache_size: usize = 10000,
 
-    /// DNSSEC validation toggle.
-    ///
-    /// NOT YET WIRED: the standalone DNSSEC validator (src/resolver/dnssec.zig)
-    /// is not invoked by the resolution pipeline, and outgoing queries do not
-    /// yet set the EDNS DO bit. This flag therefore has no effect on resolution
-    /// today and provides NO integrity guarantee. Tracked by #207 / #255
-    /// (GAP-0070). Do not rely on it for authenticated answers.
+    /// Validate replies with DNSSEC (RFC 4035 Section 5), from
+    /// `dnssec_trust_anchors` down to the name asked. Every alias on the way
+    /// is validated, and also replies without the name or the data. Bogus data
+    /// is error.DnssecValidationFailed; ResolveResult.dnssec has the result
+    /// otherwise. The DS and DNSKEY lookups count against `max_queries`.
     dnssec: bool = false,
 
-    /// GAP-0839: Fail resolution when DNSSEC validation cannot prove a
-    /// response secure. When false (permissive, the default), insecure and
-    /// indeterminate results proceed and are reported on ResolveResult.dnssec;
-    /// bogus results always fail closed regardless of this setting.
+    /// Return error.DnssecValidationFailed for everything that is not proven
+    /// secure, including NXDOMAIN, NODATA and server errors. Without it,
+    /// insecure and indeterminate results are returned and marked as such.
     ///
-    /// Scope: validation currently covers the final answer RRsets only.
-    /// CNAME intermediate hops and NXDOMAIN/NODATA denial-of-existence
-    /// (NSEC/NSEC3) are NOT yet validated; those are tracked as follow-up
-    /// gaps.
+    /// Not secure are also denials that rest on an NSEC3 record with Opt-Out
+    /// (RFC 5155 Section 9.2) or with more than 150 iterations, and zones that
+    /// use only algorithms this library does not support.
     dnssec_strict: bool = false,
 
-    /// GAP-0839: Trust anchors used to validate DNSSEC responses (zone
-    /// DNSKEY or DS anchors). Validation requires at least one anchor;
-    /// with none configured every validation result is indeterminate.
+    /// Trust anchors (DNSKEY or DS) for `dnssec`. Names outside of all anchors
+    /// are insecure; without any anchor every result is indeterminate.
     dnssec_trust_anchors: []const dnssec_mod.Validator.TrustAnchor = &.{},
 
     /// Enable QNAME minimization (RFC 9156)
@@ -181,6 +177,33 @@ const ZoneCut = struct {
     fn keepServer(self: *ZoneCut) void {
         self.first = (self.first + self.tried - 1) % self.servers.len;
         self.tried = 0;
+    }
+};
+
+/// The zone cuts met during one resolution, so that the DS and DNSKEY lookups
+/// of the validation do not start at the root again.
+const ZoneCuts = struct {
+    /// For everything in the list. Nothing is freed.
+    arena: std.mem.Allocator,
+    list: std.ArrayList(ZoneCut) = .empty,
+
+    fn add(self: *ZoneCuts, zone: ZoneCut) error{OutOfMemory}!void {
+        try self.list.append(self.arena, .{
+            .name = try self.arena.dupe(u8, zone.name),
+            .servers = try self.arena.dupe(ServerAddress, zone.servers),
+        });
+    }
+
+    /// The closest known zone whose servers can answer. A DS record is in the
+    /// zone above its owner.
+    fn closest(self: *const ZoneCuts, name: []const u8, qtype: Type) ?ZoneCut {
+        var best: ?ZoneCut = null;
+        for (self.list.items) |zone| {
+            if (!isSubdomainOf(name, zone.name)) continue;
+            if (qtype == .ds and dnsNamesEqual(name, zone.name)) continue;
+            if (best == null or labelCount(zone.name) > labelCount(best.?.name)) best = zone;
+        }
+        return best;
     }
 };
 
@@ -329,6 +352,20 @@ pub const RecursiveResolver = struct {
         }
         defer state.deinit(self.allocator);
 
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        var cuts = ZoneCuts{ .arena = arena.allocator() };
+        var source = KeySource{ .resolver = self, .state = &state };
+        var chain: chain_mod.Chain = undefined;
+        if (self.config.dnssec) {
+            chain = try chain_mod.Chain.init(arena.allocator(), self.config.dnssec_trust_anchors, .{
+                .context = &source,
+                .fetch = KeySource.fetch,
+            });
+            state.cuts = &cuts;
+            state.chain = &chain;
+        }
+
         const out = try self.resolveIterative(&state);
         observability.endQuerySpan(__obs_span, true, "");
         return out;
@@ -347,12 +384,12 @@ pub const RecursiveResolver = struct {
     /// answer, NXDOMAIN, or NODATA response is received. A reply counts only for
     /// the name just asked: see `classifyReply`.
     fn resolveIterative(self: *Self, state: *ResolutionState) !ResolveResult {
-        var zone = ZoneCut{ .servers = self.root_servers };
+        var zone = self.startZone(state);
         defer zone.deinit(self.allocator);
 
         // Number of labels of the next question, and of questions for a
         // shortened name so far.
-        var labels: usize = 1;
+        var labels: usize = labelCount(zone.name) + 1;
         var minimized: usize = 0;
         var referrals: usize = 0;
 
@@ -380,8 +417,9 @@ pub const RecursiveResolver = struct {
             ) catch |err| switch (err) {
                 error.NoResponse => {
                     const reply = failed_reply orelse return failure;
+                    try self.recordDnssecStatus(state, .indeterminate);
                     failed_reply = null;
-                    return ResolveResult{ .status = .servfail, .answer = reply, .from_cache = false };
+                    return ResolveResult{ .status = .servfail, .answer = reply, .from_cache = false, .dnssec = state.dnssec };
                 },
                 else => return err,
             };
@@ -409,23 +447,18 @@ pub const RecursiveResolver = struct {
                     failed_reply = copy;
                     continue;
                 },
-                .no_name => return ResolveResult{
-                    .status = .nxdomain,
-                    .answer = try self.allocator.dupe(u8, response),
-                    .from_cache = false,
-                },
-                .no_data => return ResolveResult{
-                    .status = .nodata,
-                    .answer = try self.allocator.dupe(u8, response),
-                    .from_cache = false,
+                .no_name, .no_data => {
+                    try self.validate(state, response, query_name, if (kind == .no_name) .no_name else .no_data);
+                    return ResolveResult{
+                        .status = if (kind == .no_name) .nxdomain else .nodata,
+                        .answer = try self.allocator.dupe(u8, response),
+                        .from_cache = false,
+                        .dnssec = state.dnssec,
+                    };
                 },
                 .answer => {
-                    // GAP-0839: Validate DNSSEC before caching.
-                    // Bogus responses (and, in strict mode,
-                    // insecure/indeterminate ones) fail closed
-                    // here: the error propagates before the
-                    // response is cached or returned.
-                    const dnssec_status = try self.enforceDnssecPolicy(response, msg);
+                    // Only a reply that passes the DNSSEC policy is cached.
+                    try self.validate(state, response, query_name, .answer);
 
                     self.cacheResponse(response, msg) catch |err| {
                         // Cache population is best-effort; resolution succeeds regardless.
@@ -436,21 +469,28 @@ pub const RecursiveResolver = struct {
                         .status = .success,
                         .answer = try self.allocator.dupe(u8, response),
                         .from_cache = false,
-                        .dnssec = dnssec_status,
+                        .dnssec = state.dnssec,
                     };
                 },
                 .alias => |target| {
+                    if (!state.follow_aliases) return ResolveResult{
+                        .status = .success,
+                        .answer = try self.allocator.dupe(u8, response),
+                        .from_cache = false,
+                    };
+                    try self.validate(state, response, query_name, .alias);
+
                     try state.cname_chain.ensureUnusedCapacity(self.allocator, 1);
                     state.cname_chain.appendAssumeCapacity(try self.allocator.dupe(u8, target));
                     if (state.cname_chain.items.len > max_cname_chain_length) {
                         return error.CnameLoopDetected;
                     }
 
-                    // Restart resolution for the target from the root
+                    // Restart resolution for the target
                     state.original_qname = state.cname_chain.items[state.cname_chain.items.len - 1];
                     zone.deinit(self.allocator);
-                    zone = .{ .servers = self.root_servers };
-                    labels = 1;
+                    zone = self.startZone(state);
+                    labels = labelCount(zone.name) + 1;
                     minimized = 0;
                     referrals = 0;
                 },
@@ -467,6 +507,7 @@ pub const RecursiveResolver = struct {
                     const next = try self.enterZone(ref, state) orelse continue;
                     zone.deinit(self.allocator);
                     zone = next;
+                    if (state.cuts) |cuts| try cuts.add(zone);
                     labels = labelCount(zone.name) + 1;
                 },
                 .more_labels => {
@@ -481,6 +522,14 @@ pub const RecursiveResolver = struct {
             failed_reply = null;
             failure = error.NoResponse;
         }
+    }
+
+    /// Where the resolution of `state.original_qname` starts.
+    fn startZone(self: *Self, state: *const ResolutionState) ZoneCut {
+        if (state.cuts) |cuts| {
+            if (cuts.closest(state.original_qname, state.qtype)) |zone| return zone;
+        }
+        return .{ .servers = self.root_servers };
     }
 
     /// The servers of the zone that `ref` leads to, or null if none of them has
@@ -974,6 +1023,7 @@ pub const RecursiveResolver = struct {
             .current_zone = ".",
             .cname_chain = .empty,
             .deadline_ms = parent_state.deadline_ms,
+            .cuts = parent_state.cuts,
         };
         defer child_state.deinit(self.allocator);
         // Propagate the child's query_count back to the parent, also when the
@@ -1038,378 +1088,59 @@ pub const RecursiveResolver = struct {
         self.cache.clear();
     }
 
-    // =========================================================================
-    // GAP-0839: DNSSEC validation in the resolution path (RFC 4035 Section 5)
-    // =========================================================================
-
-    /// Maximum records considered per section during DNSSEC validation.
-    /// Responses exceeding this are treated as indeterminate rather than
-    /// risking unbounded work on attacker-controlled input.
-    const max_dnssec_rrs = 32;
-
-    /// Apply the DNSSEC validation policy to a successful response
-    /// (GAP-0839). Returns null when DNSSEC validation is disabled.
-    ///
-    /// Policy:
-    ///   - bogus: fail closed (error.DnssecValidationFailed) -- the caller
-    ///     must not cache or return the response
-    ///   - insecure/indeterminate: permissive mode proceeds (result is
-    ///     reported on ResolveResult.dnssec); strict mode fails closed
-    ///   - secure: proceed
-    fn enforceDnssecPolicy(
-        self: *Self,
-        response: []const u8,
-        msg: Message,
-    ) !?dnssec_mod.ValidationResult {
-        if (!self.config.dnssec) return null;
-
-        const result = try self.validateDnssecResponse(response, msg);
-        switch (result) {
-            .bogus => return error.DnssecValidationFailed,
-            .secure => {},
-            .insecure, .indeterminate => {
-                if (self.config.dnssec_strict) {
-                    return error.DnssecValidationFailed;
-                }
-            },
-        }
-        return result;
+    /// Validate what `response` says about `name` if DNSSEC is enabled, and
+    /// record the result in `state`. The caller must not use the response if
+    /// this fails.
+    fn validate(self: *Self, state: *ResolutionState, response: []const u8, name: []const u8, kind: chain_mod.ReplyKind) !void {
+        const chain = state.chain orelse return;
+        var buf: [name_mod.max_name_length]u8 = undefined;
+        const wire_name = try Name.encodeBuf(name, &buf);
+        try self.recordDnssecStatus(state, try chain.validate(response, wire_name, state.qtype, kind));
     }
 
-    /// A set of DNSKEYs trusted for validation, each bound to the zone
-    /// (apex owner, dotted string form) it may sign for. `zones[i]` points
-    /// either at config-owned anchor memory or into `zone_bufs[i]`, so the
-    /// set must be filled in place and never copied by value.
-    const TrustedKeySet = struct {
-        keys: [max_dnssec_rrs]ResourceRecord.DnskeyData = undefined,
-        tags: [max_dnssec_rrs]u16 = undefined,
-        zones: [max_dnssec_rrs][]const u8 = undefined,
-        zone_bufs: [max_dnssec_rrs][256]u8 = undefined,
-        count: usize = 0,
-    };
-
-    /// Per-RRset verification outcome (see verifyAnswerRrset).
-    const RrsetVerdict = enum {
-        /// A trusted key verified a covering RRSIG.
-        secure,
-        /// A covering RRSIG failed verification or was malformed.
-        bogus,
-        /// No usable covering RRSIG (unsigned, or signer out of ancestry).
-        no_signature,
-        /// Only signatures with algorithms this library cannot verify.
-        unsupported_alg,
-        /// Signed, but no trusted key available to check against.
-        no_trusted_key,
-    };
-
-    /// Validate the answer RRsets of a response against RRSIGs and the
-    /// configured trust anchors (GAP-0839, minimum spec-compliant scope).
-    ///
-    /// Scope: answer RRsets' RRSIGs are verified against trusted DNSKEYs --
-    /// DNSKEY-type trust anchors directly, plus DNSKEYs present in the
-    /// response that match a DS-type trust anchor. A full iterative
-    /// DS-walk from the root (fetching DNSKEY/DS RRsets per delegation,
-    /// dnssec.Validator.validateChainOfTrust) is NOT performed here; that
-    /// depth is tracked separately, as are CNAME intermediate hops and
-    /// NXDOMAIN/NODATA denial-of-existence (NSEC/NSEC3) validation.
-    /// Signatures using algorithms this library cannot verify (e.g.
-    /// deprecated RSA/SHA-1, GAP-0842) are treated as insecure, not bogus.
-    ///
-    /// Zone boundaries (RFC 4035 Section 5.3.1): an RRset is only eligible
-    /// for `secure` when its owner lies within a configured anchor's zone,
-    /// its RRSIG signer is an ancestor (or equal) of the owner, and the
-    /// validating key belongs to the zone named by the signer field.
-    fn validateDnssecResponse(
-        self: *Self,
-        response: []const u8,
-        msg: Message,
-    ) error{OutOfMemory}!dnssec_mod.ValidationResult {
-        // Trust anchors are required to anchor validation.
-        if (self.config.dnssec_trust_anchors.len == 0) return .indeterminate;
-
-        var validator = dnssec_mod.Validator.init(self.allocator);
-        defer validator.deinit();
-        for (self.config.dnssec_trust_anchors) |anchor| {
-            try validator.addTrustAnchor(anchor);
-        }
-
-        // Collect answer RRs (the RRsets to validate) and covering RRSIGs.
-        // Owner names on the wire are usually compressed (a pointer back to
-        // the question name); canonical RRSIG verification requires the
-        // uncompressed owner (RFC 4034 Section 6.2), so decompress each
-        // answer owner up front.
-        var answer_rrs: [max_dnssec_rrs]ResourceRecord = undefined;
-        var answer_owner_bufs: [max_dnssec_rrs][name_mod.max_name_length]u8 = undefined;
-        var answer_count: usize = 0;
-        var rrsig_rrs: [max_dnssec_rrs]ResourceRecord = undefined;
-        var rrsig_count: usize = 0;
-
-        var ans_iter = msg.answers();
-        while (ans_iter.next() catch return .bogus) |rr| {
-            if (rr.rtype == .rrsig) {
-                if (rrsig_count >= max_dnssec_rrs) return .indeterminate;
-                // The RRSIG owner is only ever compared via string form
-                // (which resolves pointers) and its signer name lives
-                // uncompressed inside RDATA (RFC 4034 Section 3.1.7), so
-                // no decompression is needed here.
-                rrsig_rrs[rrsig_count] = rr;
-                rrsig_count += 1;
-            } else {
-                if (answer_count >= max_dnssec_rrs) return .indeterminate;
-                answer_rrs[answer_count] = rr;
-                if (rr.name.compressed) {
-                    var str_buf: [256]u8 = undefined;
-                    const owner_str = rr.name.toStringBuf(&str_buf, response) catch return .bogus;
-                    answer_rrs[answer_count].name = Name.encodeBuf(
-                        owner_str,
-                        &answer_owner_bufs[answer_count],
-                    ) catch return .bogus;
-                }
-                answer_count += 1;
-            }
-        }
-        if (answer_count == 0) return .insecure;
-
-        // Collect DNSKEYs present anywhere in the response.
-        var dnskey_rrs: [max_dnssec_rrs]ResourceRecord = undefined;
-        var dnskey_count: usize = 0;
-        const section_iters = [_]message_mod.RecordIterator{
-            msg.answers(), msg.authority(), msg.additional(),
-        };
-        for (section_iters) |section_iter| {
-            var it = section_iter;
-            while (it.next() catch null) |rr| {
-                if (rr.rtype == .dnskey and dnskey_count < max_dnssec_rrs) {
-                    dnskey_rrs[dnskey_count] = rr;
-                    dnskey_count += 1;
-                }
-            }
-        }
-
-        var trust = TrustedKeySet{};
-        self.buildDnssecTrustSet(&validator, dnskey_rrs[0..dnskey_count], response, &trust);
-
-        // Validate each answer RRset.
-        var any_insecure = false;
-        var any_indeterminate = false;
-
-        var processed = [_]bool{false} ** max_dnssec_rrs;
-        var name_buf_a: [256]u8 = undefined;
-        var name_buf_b: [256]u8 = undefined;
-
-        var i: usize = 0;
-        while (i < answer_count) : (i += 1) {
-            if (processed[i]) continue;
-            const head = answer_rrs[i];
-            const head_name = head.name.toStringBuf(&name_buf_a, response) catch return .bogus;
-
-            // Gather all members of this RRset (same owner, type, class).
-            var members: [max_dnssec_rrs]ResourceRecord = undefined;
-            var member_count: usize = 0;
-            var j: usize = i;
-            while (j < answer_count) : (j += 1) {
-                if (processed[j]) continue;
-                const rr = answer_rrs[j];
-                if (rr.rtype != head.rtype or rr.class != head.class) continue;
-                const rr_name = rr.name.toStringBuf(&name_buf_b, response) catch return .bogus;
-                if (!std.ascii.eqlIgnoreCase(head_name, rr_name)) continue;
-                processed[j] = true;
-                members[member_count] = rr;
-                member_count += 1;
-            }
-
-            // Zone boundary: an RRset whose owner lies outside every
-            // configured anchor's zone is outside our trust scope -- it can
-            // never be proven secure by these anchors (insecure, not bogus).
-            if (!ownerWithinAnyAnchorZone(self.config.dnssec_trust_anchors, head_name)) {
-                any_insecure = true;
-                continue;
-            }
-
-            const verdict = try verifyAnswerRrset(
-                &validator,
-                members[0..member_count],
-                head_name,
-                rrsig_rrs[0..rrsig_count],
-                response,
-                &trust,
-            );
-            switch (verdict) {
-                .secure => {},
-                .bogus => return .bogus,
-                .no_signature, .unsupported_alg => any_insecure = true,
-                .no_trusted_key => any_indeterminate = true,
-            }
-        }
-
-        // Tally precedence: insecure beats indeterminate; secure requires
-        // every RRset to have verified (any bogus already returned above).
-        if (any_insecure) return .insecure;
-        if (any_indeterminate) return .indeterminate;
-        return .secure;
+    /// Apply the policy to one more step of the resolution: bogus data is an
+    /// error, in strict mode everything that is not secure. The weakest step
+    /// decides about the whole resolution.
+    fn recordDnssecStatus(self: *const Self, state: *ResolutionState, status: dnssec_mod.ValidationResult) error{DnssecValidationFailed}!void {
+        if (state.chain == null) return;
+        if (status == .bogus or (self.config.dnssec_strict and status != .secure)) return error.DnssecValidationFailed;
+        state.dnssec = chain_mod.weakest(state.dnssec, status);
     }
 
-    /// Build the set of DNSKEYs trusted for this validation pass:
-    /// (1) DNSKEY-type trust anchors (the anchor data IS DNSKEY RDATA),
-    /// bound to the anchor's configured zone; and (2) DNSKEYs present in
-    /// the response that match a DS-type trust anchor digest, bound to
-    /// their owner name (which the DS digest covers) and accepted only
-    /// within the anchor's zone. Keys failing RFC 4034 Section 2.1.1/2.1.2
-    /// sanity (protocol != 3, Zone Key flag clear, or REVOKE set) are
-    /// skipped.
-    fn buildDnssecTrustSet(
-        self: *Self,
-        validator: *dnssec_mod.Validator,
-        dnskey_rrs: []const ResourceRecord,
-        response: []const u8,
-        trust: *TrustedKeySet,
-    ) void {
-        // (1) DNSKEY-type trust anchors.
-        for (self.config.dnssec_trust_anchors) |anchor| {
-            if (!anchor.is_dnskey or anchor.data.len < 4) continue;
-            if (trust.count >= max_dnssec_rrs) break;
-            const key = ResourceRecord.DnskeyData{
-                .flags = .{ .raw = std.mem.readInt(u16, anchor.data[0..2], .big) },
-                .protocol = anchor.data[2],
-                .algorithm = @enumFromInt(anchor.data[3]),
-                .public_key = anchor.data[4..],
+    /// Looks up DS and DNSKEY records for the chain of trust of a resolution.
+    const KeySource = struct {
+        resolver: *Self,
+        state: *ResolutionState,
+
+        fn fetch(context: *anyopaque, name: []const u8, qtype: Type, allocator: std.mem.Allocator) error{OutOfMemory}!?[]const u8 {
+            const self: *KeySource = @ptrCast(@alignCast(context));
+            const parent_state = self.state;
+            var buf: [name_mod.max_name_length]u8 = undefined;
+            const text = nameText(.{ .labels = name, .wire_length = name.len }, &buf, name) catch return null;
+            var child_state = ResolutionState{
+                .original_qname = text,
+                .qtype = qtype,
+                .depth = parent_state.depth + 1,
+                .query_count = parent_state.query_count,
+                .current_zone = ".",
+                .cname_chain = .empty,
+                .deadline_ms = parent_state.deadline_ms,
+                .cuts = parent_state.cuts,
+                .follow_aliases = false,
             };
-            if (!dnskeyUsable(key)) continue;
-            trust.keys[trust.count] = key;
-            trust.tags[trust.count] = ResourceRecord.calculateKeyTag(anchor.data);
-            trust.zones[trust.count] = anchor.zone;
-            trust.count += 1;
-        }
+            defer child_state.deinit(self.resolver.allocator);
+            defer parent_state.query_count = child_state.query_count;
 
-        // (2) Response DNSKEYs that match a DS-type trust anchor digest.
-        for (dnskey_rrs) |key_rr| {
-            if (trust.count >= max_dnssec_rrs) break;
-            const key_data = key_rr.parseDNSKEY() catch continue;
-            if (!dnskeyUsable(key_data)) continue;
-
-            // DS digests are computed over the canonical (uncompressed)
-            // wire owner name; re-encode via string form to resolve any
-            // compression pointers.
-            var owner_str_buf: [256]u8 = undefined;
-            const owner_str = key_rr.name.toStringBuf(&owner_str_buf, response) catch continue;
-            var owner_wire_buf: [name_mod.max_name_length]u8 = undefined;
-            const owner_wire = Name.encodeBuf(owner_str, &owner_wire_buf) catch continue;
-
-            for (self.config.dnssec_trust_anchors) |anchor| {
-                if (anchor.is_dnskey) continue;
-                const digest_type = anchor.digest_type orelse continue;
-                // Zone boundary: a DS anchor only vouches for keys at or
-                // below its configured zone.
-                if (!isSubdomainOf(owner_str, anchor.zone)) continue;
-                const ds = ResourceRecord.DsData{
-                    .key_tag = anchor.key_tag,
-                    .algorithm = anchor.algorithm,
-                    .digest_type = digest_type,
-                    .digest = anchor.data,
-                };
-                const matches = validator.verifyDsMatch(key_data, key_rr.rdata, owner_wire.labels, ds) catch continue;
-                if (matches) {
-                    trust.keys[trust.count] = key_data;
-                    trust.tags[trust.count] = ResourceRecord.calculateKeyTag(key_rr.rdata);
-                    // The key's zone is its owner name (zone apex); copy
-                    // the string into stable storage owned by the set.
-                    const zone_buf = &trust.zone_bufs[trust.count];
-                    @memcpy(zone_buf[0..owner_str.len], owner_str);
-                    trust.zones[trust.count] = zone_buf[0..owner_str.len];
-                    trust.count += 1;
-                    break;
-                }
-            }
-        }
-    }
-
-    /// Verify one answer RRset (all `members` share owner/type/class)
-    /// against the covering RRSIGs and the trusted-key set.
-    ///
-    /// `owner_str` is the RRset owner in dotted string form. RRSIGs whose
-    /// signer is not an ancestor (or equal) of the owner are unusable per
-    /// RFC 4035 Section 5.3.1 and are skipped; a trusted key is only
-    /// consulted when its zone equals the RRSIG signer name.
-    fn verifyAnswerRrset(
-        validator: *dnssec_mod.Validator,
-        members: []const ResourceRecord,
-        owner_str: []const u8,
-        rrsigs: []const ResourceRecord,
-        response: []const u8,
-        trust: *const TrustedKeySet,
-    ) error{OutOfMemory}!RrsetVerdict {
-        var sig_found = false;
-        var saw_bogus = false;
-        var saw_unsupported = false;
-        var sig_name_buf: [256]u8 = undefined;
-        var signer_buf: [256]u8 = undefined;
-
-        for (rrsigs) |sig_rr| {
-            const sig_name = sig_rr.name.toStringBuf(&sig_name_buf, response) catch continue;
-            if (!std.ascii.eqlIgnoreCase(owner_str, sig_name)) continue;
-            const sig_data = sig_rr.parseRRSIG(response) catch {
-                saw_bogus = true;
-                continue;
+            const result = self.resolver.resolveIterative(&child_state) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return null,
             };
-            if (sig_data.type_covered != members[0].rtype) continue;
-
-            // RFC 4035 Section 5.3.1: the signer name must be the zone
-            // containing the RRset owner; a signature claiming a signer
-            // outside the owner's ancestry can never be valid.
-            const signer_str = sig_data.signer.toStringBuf(&signer_buf, response) catch continue;
-            if (!isSubdomainOf(owner_str, signer_str)) continue;
-
-            sig_found = true;
-
-            for (trust.keys[0..trust.count], trust.tags[0..trust.count], trust.zones[0..trust.count]) |key, tag, zone| {
-                if (tag != sig_data.key_tag) continue;
-                if (key.algorithm != sig_data.algorithm) continue;
-                // Zone boundary: the validating key must belong to the
-                // zone named by the RRSIG signer field.
-                if (!dnsNamesEqual(signer_str, zone)) continue;
-                const ok = validator.verifyRrsigInMessage(sig_data, members, key, response) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    // Unverifiable algorithm (e.g. deprecated RSA/SHA-1):
-                    // treated as insecure, not bogus.
-                    error.UnsupportedAlgorithm => {
-                        saw_unsupported = true;
-                        continue;
-                    },
-                    else => {
-                        saw_bogus = true;
-                        continue;
-                    },
-                };
-                if (ok) return .secure;
-                saw_bogus = true;
-            }
+            const answer = result.answer orelse return null;
+            defer self.resolver.allocator.free(answer);
+            return if (result.status == .servfail) null else try allocator.dupe(u8, answer);
         }
-
-        if (saw_bogus) return .bogus;
-        if (!sig_found) return .no_signature;
-        if (saw_unsupported) return .unsupported_alg;
-        return .no_trusted_key;
-    }
+    };
 };
-
-/// RFC 4034 Section 2.1.1/2.1.2 DNSKEY sanity: usable for validation only
-/// when the protocol field is 3, the Zone Key flag (bit 7) is set, and the
-/// key is not revoked (RFC 5011 REVOKE bit).
-fn dnskeyUsable(key: ResourceRecord.DnskeyData) bool {
-    return key.protocol == 3 and key.flags.isZoneKey() and !key.flags.isRevoked();
-}
-
-/// True if `owner` (dotted string form) lies within at least one configured
-/// trust anchor's zone.
-fn ownerWithinAnyAnchorZone(
-    anchors: []const dnssec_mod.Validator.TrustAnchor,
-    owner: []const u8,
-) bool {
-    for (anchors) |anchor| {
-        if (isSubdomainOf(owner, anchor.zone)) return true;
-    }
-    return false;
-}
 
 /// The form in which the resolver keeps names, which is also the one that
 /// Name.toStringBuf writes: no trailing dot, and "." for the root.
@@ -1493,6 +1224,15 @@ const ResolutionState = struct {
     last_query_name: ?[]const u8 = null,
     /// Time at which the whole resolution ends; null means no limit.
     deadline_ms: ?i64 = null,
+    /// Zone cuts of the whole resolution; null without DNSSEC.
+    cuts: ?*ZoneCuts = null,
+    /// Validates the replies. Null without DNSSEC, and for lookups of name
+    /// server addresses and keys.
+    chain: ?*chain_mod.Chain = null,
+    /// Weakest result of the validation so far
+    dnssec: ?dnssec_mod.ValidationResult = null,
+    /// If false, a reply with an alias is returned as it is.
+    follow_aliases: bool = true,
 
     /// Time for one query: `timeout_ms`, or less if the resolution ends before.
     fn queryTimeout(self: *const ResolutionState, timeout_ms: u32) error{Timeout}!u32 {
@@ -1539,9 +1279,10 @@ pub const ResolveResult = struct {
     /// Whether the result came from cache
     from_cache: bool,
 
-    /// GAP-0839: DNSSEC validation outcome for this resolution.
-    /// null when DNSSEC validation was not enabled (config.dnssec=false)
-    /// or the result did not go through the answer-validation path.
+    /// Result of the DNSSEC validation; null if config.dnssec is false. It is
+    /// about the records of the name in the question of `answer`, or their
+    /// absence, and about the aliases that led to this name. Other records in
+    /// `answer` are not covered.
     dnssec: ?dnssec_mod.ValidationResult = null,
 };
 
@@ -2223,6 +1964,43 @@ fn buildTestResponseBytes(
     return list.toOwnedSlice(allocator);
 }
 
+/// Validate the answer in `response` for the name in its question. Lookups of
+/// other records fail.
+fn testValidate(resolver: *RecursiveResolver, response: []const u8, msg: Message) !?dnssec_mod.ValidationResult {
+    test_responder = struct {
+        fn respond(query: []const u8, _: ServerAddress, allocator: std.mem.Allocator) error{OutOfMemory}![]u8 {
+            const resp = try allocator.dupe(u8, query);
+            resp[2] = 0x84; // QR=1, AA=1
+            resp[3] = 0x02; // SERVFAIL
+            return resp;
+        }
+    }.respond;
+    defer test_responder = null;
+
+    var arena = std.heap.ArenaAllocator.init(resolver.allocator);
+    defer arena.deinit();
+    var buf: [name_mod.max_name_length]u8 = undefined;
+    var questions = msg.questions();
+    const question = (try questions.next()).?;
+    var state = ResolutionState{
+        .original_qname = try nameText(question.qname, &buf, response),
+        .qtype = question.qtype,
+        .depth = 0,
+        .query_count = 0,
+        .current_zone = ".",
+        .cname_chain = .empty,
+    };
+    defer state.deinit(resolver.allocator);
+    var source = RecursiveResolver.KeySource{ .resolver = resolver, .state = &state };
+    var chain = try chain_mod.Chain.init(arena.allocator(), resolver.config.dnssec_trust_anchors, .{
+        .context = &source,
+        .fetch = RecursiveResolver.KeySource.fetch,
+    });
+    if (resolver.config.dnssec) state.chain = &chain;
+    try resolver.validate(&state, response, state.original_qname, .answer);
+    return state.dnssec;
+}
+
 test "GAP-0839: RecursiveConfig DNSSEC defaults are off (behavior unchanged)" {
     const config = RecursiveConfig{};
     try std.testing.expect(!config.dnssec);
@@ -2246,7 +2024,7 @@ test "GAP-0839: dnssec=false performs no validation (status null)" {
     defer resolver.deinit();
 
     // Unsigned response with dnssec disabled: no validation, no error.
-    const status = try resolver.enforceDnssecPolicy(response, msg);
+    const status = try testValidate(&resolver, response, msg);
     try std.testing.expect(status == null);
 }
 
@@ -2272,7 +2050,7 @@ test "GAP-0839: strict mode fails closed on response lacking valid RRSIG chain" 
         .is_dnskey = true,
     }};
 
-    // Strict mode: unsigned answer -> insecure -> error (fail closed).
+    // Strict mode: unsigned answer -> error (fail closed).
     // The error propagates before cacheResponse in resolveIterative, so
     // nothing is cached.
     var strict_resolver = try RecursiveResolver.init(allocator, .{
@@ -2283,17 +2061,16 @@ test "GAP-0839: strict mode fails closed on response lacking valid RRSIG chain" 
     defer strict_resolver.deinit();
     try std.testing.expectError(
         error.DnssecValidationFailed,
-        strict_resolver.enforceDnssecPolicy(response, msg),
+        testValidate(&strict_resolver, response, msg),
     );
 
-    // Permissive mode (default): proceeds, marked insecure.
+    // Below a trust anchor unsigned data is bogus in permissive mode too.
     var permissive_resolver = try RecursiveResolver.init(allocator, .{
         .dnssec = true,
         .dnssec_trust_anchors = &anchors,
     });
     defer permissive_resolver.deinit();
-    const status = try permissive_resolver.enforceDnssecPolicy(response, msg);
-    try std.testing.expectEqual(dnssec_mod.ValidationResult.insecure, status.?);
+    try std.testing.expectError(error.DnssecValidationFailed, testValidate(&permissive_resolver, response, msg));
 }
 
 test "GAP-0839: valid Ed25519 chain to configured trust anchor is secure; tampered is bogus" {
@@ -2374,7 +2151,7 @@ test "GAP-0839: valid Ed25519 chain to configured trust anchor is secure; tamper
     });
     defer resolver.deinit();
 
-    const status = try resolver.enforceDnssecPolicy(response, msg);
+    const status = try testValidate(&resolver, response, msg);
     try std.testing.expectEqual(dnssec_mod.ValidationResult.secure, status.?);
 
     // Tamper with the A record RDATA: the same chain must now be bogus and
@@ -2393,7 +2170,7 @@ test "GAP-0839: valid Ed25519 chain to configured trust anchor is secure; tamper
     defer permissive_resolver.deinit();
     try std.testing.expectError(
         error.DnssecValidationFailed,
-        permissive_resolver.enforceDnssecPolicy(tampered, tampered_msg),
+        testValidate(&permissive_resolver, tampered, tampered_msg),
     );
 }
 
@@ -2486,7 +2263,7 @@ test "GAP-0839 review: compressed answer owner names validate secure" {
     });
     defer resolver.deinit();
 
-    const status = try resolver.enforceDnssecPolicy(response, msg);
+    const status = try testValidate(&resolver, response, msg);
     try std.testing.expectEqual(dnssec_mod.ValidationResult.secure, status.?);
 }
 
@@ -2531,7 +2308,7 @@ test "GAP-0839 review: anchor zone does not validate out-of-zone RRset" {
     defer resolver.deinit();
 
     // Outside the anchor's zone of trust: insecure, never secure.
-    const status = try resolver.enforceDnssecPolicy(response, msg);
+    const status = try testValidate(&resolver, response, msg);
     try std.testing.expectEqual(dnssec_mod.ValidationResult.insecure, status.?);
 }
 
@@ -2576,8 +2353,7 @@ test "GAP-0839 review: RRSIG signer outside owner ancestry is rejected" {
     });
     defer resolver.deinit();
 
-    const status = try resolver.enforceDnssecPolicy(response, msg);
-    try std.testing.expectEqual(dnssec_mod.ValidationResult.insecure, status.?);
+    try std.testing.expectError(error.DnssecValidationFailed, testValidate(&resolver, response, msg));
 }
 
 test "GAP-0839 review: DNSKEY anchor with protocol != 3 is ignored" {
@@ -2621,7 +2397,7 @@ test "GAP-0839 review: DNSKEY anchor with protocol != 3 is ignored" {
 
     // Signed and in-zone, but the only configured key is unusable:
     // indeterminate (no trusted key to check against), never secure.
-    const status = try resolver.enforceDnssecPolicy(response, msg);
+    const status = try testValidate(&resolver, response, msg);
     try std.testing.expectEqual(dnssec_mod.ValidationResult.indeterminate, status.?);
 }
 
@@ -3001,4 +2777,46 @@ test "SONNY-8428: a truncated reply is asked for again over TCP" {
     defer resolver.deinit();
     try std.testing.expectError(error.NoResponse, resolver.resolve("www.example.com", .a));
     try std.testing.expectEqual(@as(usize, 0), resolver.cache.len());
+}
+
+/// Like respondWithReferrals, but counts the queries and ignores their OPT record.
+fn respondWithReferralsCounted(query: []const u8, server: ServerAddress, allocator: std.mem.Allocator) error{OutOfMemory}![]u8 {
+    test_query_count += 1;
+    const question = question_mod.Question.parse(query, 12) catch unreachable;
+    const resp = try respondWithReferrals(query[0 .. 12 + question.wire_length], server, allocator);
+    if (question.qtype != .ns) resp[11] = 0; // ARCOUNT
+    return resp;
+}
+
+test "SONNY-8428: lookups for the validation start at the closest known zone" {
+    test_responder = respondWithReferralsCounted;
+    defer test_responder = null;
+    test_query_count = 0;
+    const key = [_]u8{ 1, 0, 3, 15 } ++ [_]u8{1} ** 32;
+    var resolver = try RecursiveResolver.init(std.testing.allocator, .{ .dnssec = true, .dnssec_trust_anchors = &.{.{
+        .zone = "a.test",
+        .key_tag = 0,
+        .algorithm = .ed25519,
+        .digest_type = null,
+        .data = &key,
+        .is_dnskey = true,
+    }} });
+    defer resolver.deinit();
+    try std.testing.expectError(error.DnssecValidationFailed, resolver.resolve("b.a.test", .a));
+    // Two referrals and the address; then DS of "b.a.test" from the servers of
+    // "a.test".
+    try std.testing.expectEqual(@as(usize, 4), test_query_count);
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var cuts = ZoneCuts{ .arena = arena.allocator() };
+    for ([_][]const u8{ "test", "a.test", "b.test" }) |name| try cuts.add(.{ .name = name, .servers = &.{} });
+    try std.testing.expectEqualStrings("a.test", cuts.closest("x.A.test", .a).?.name);
+    try std.testing.expectEqualStrings("a.test", cuts.closest("a.test", .dnskey).?.name);
+    try std.testing.expectEqualStrings("test", cuts.closest("a.test", .ds).?.name);
+    try std.testing.expect(cuts.closest("test", .ds) == null);
+}
+
+test {
+    _ = @import("recursive_dnssec_test.zig");
 }

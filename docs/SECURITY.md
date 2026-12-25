@@ -169,14 +169,23 @@ var resolver = try RecursiveResolver.init(allocator, config);
 
 ## DNSSEC Considerations
 
-> ⚠️ **DNSSEC validation is NOT active.** The validator in
-> `src/resolver/dnssec.zig` is a standalone module with no callers in the
-> resolution pipeline, and outgoing queries do not set the EDNS DO bit. Setting
-> `RecursiveConfig.dnssec = true` currently has no effect on resolution and
-> provides **no** integrity guarantee — answers are not authenticated. Do not
-> rely on this library for DNSSEC-validated answers. Tracked by issues #207
-> (wiring) and #255. The algorithm table below describes the verification
-> primitives that exist, not an end-to-end validated path.
+DNSSEC validation is off by default. With `RecursiveConfig.dnssec = true` and at
+least one trust anchor, `RecursiveResolver` follows the chain of trust from the
+anchor to the zone of the name asked and validates the answer, every alias on
+the way, and the proof that a name or its records do not exist. Bogus data is
+`error.DnssecValidationFailed`. `ResolveResult.dnssec` has the result otherwise,
+and with `dnssec_strict` everything that is not secure is an error.
+
+- Unsigned data below a trust anchor is bogus unless an insecure delegation is
+  proven. Names outside of all anchors are insecure; without anchors every
+  result is indeterminate.
+- Denials that rest on an NSEC3 record with Opt-Out or with more than 150
+  iterations, and zones that use only algorithms this library does not support,
+  are insecure. Strict mode refuses them.
+- The result is about the records of the name in the question of
+  `ResolveResult.answer`. Other records in the message are not covered.
+- Trust anchors are not updated automatically (RFC 5011).
+- `StubResolver` and `Client` do not validate.
 
 ### Algorithm Support
 

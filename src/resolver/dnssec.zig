@@ -699,7 +699,7 @@ fn verifyRsa(
     // PKCS#1 v1.5 verification needs a comptime modulus length; dispatch
     // over RSA key sizes used in DNSSEC deployments (512..4096 bits).
     switch (signature.len) {
-        inline 64, 96, 128, 192, 256, 384, 512 => |modulus_len| {
+        inline 64, 96, 128, 160, 192, 256, 384, 512 => |modulus_len| {
             // EMSA-PKCS1-v1_5 requires emLen >= tLen + 11 (RFC 8017
             // Section 9.2); tLen is the 19-byte DigestInfo prefix plus
             // the digest. Keys too small for the digest cannot carry a
