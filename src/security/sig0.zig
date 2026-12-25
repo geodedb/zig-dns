@@ -158,7 +158,8 @@ pub const Sig0KeyPair = struct {
                     .algorithm = algorithm,
                     .private_key = .{ .ecdsa_p256_sha256 = key_pair.secret_key },
                     .public_key = public_key,
-                    .key_tag = calculateKeyTag(algorithm, public_key),
+                    // The DNSKEY holds the point without the leading 0x04 (RFC 6605)
+                    .key_tag = calculateKeyTag(algorithm, public_key[1..]),
                 };
             },
             .ecdsa_p384_sha384 => {
@@ -176,7 +177,8 @@ pub const Sig0KeyPair = struct {
                     .algorithm = algorithm,
                     .private_key = .{ .ecdsa_p384_sha384 = key_pair.secret_key },
                     .public_key = public_key,
-                    .key_tag = calculateKeyTag(algorithm, public_key),
+                    // The DNSKEY holds the point without the leading 0x04 (RFC 6605)
+                    .key_tag = calculateKeyTag(algorithm, public_key[1..]),
                 };
             },
             .rsa_sha256, .rsa_sha512 => return error.UnsupportedAlgorithm,
@@ -1660,12 +1662,18 @@ test "SIG(0) ECDSA P-256 sign->verify round trips through the seam (dual-mode)" 
     // (0x04 || X || Y); fromDnskey expects the 64-byte DNSKEY raw form
     // (X || Y), so strip the leading 0x04.
     var pubkey = try Sig0PublicKey.fromDnskey("host.example.com", .ecdsa_p256_sha256, key_pair.public_key[1..]);
-    // generate() derives key_tag from the 65-byte SEC1 form while fromDnskey
-    // derives it from the 64-byte DNSKEY form, so the two tags differ (a
-    // pre-existing dns ECDSA key_tag quirk unrelated to the crypto seam).
-    // Align the tag so verify exercises the seam signature path rather than
-    // short-circuiting on the key-tag binding check.
-    pubkey.key_tag = key_pair.key_tag;
+    const result = try ctx.verify(signed, &pubkey);
+    try std.testing.expect(result.valid);
+}
+test "SONNY-8428: SIG(0) ECDSA P-384 sign->verify with the key from the DNSKEY" {
+    const allocator = std.testing.allocator;
+    var key_pair = try Sig0KeyPair.generate(allocator, "host.example.com", .ecdsa_p384_sha384);
+    defer key_pair.deinit(allocator);
+    const msg = [_]u8{0x00} ** 12;
+    var ctx = Sig0Context.init(allocator);
+    const signed = try ctx.sign(&msg, &key_pair);
+    defer allocator.free(signed);
+    var pubkey = try Sig0PublicKey.fromDnskey("host.example.com", .ecdsa_p384_sha384, key_pair.public_key[1..]);
     const result = try ctx.verify(signed, &pubkey);
     try std.testing.expect(result.valid);
 }
