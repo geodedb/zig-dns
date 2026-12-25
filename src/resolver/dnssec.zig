@@ -5,9 +5,11 @@
 //!
 //! This module provides DNSSEC validation capabilities including:
 //! - DS record validation (verifying DNSKEY matches DS)
-//! - NSEC/NSEC3 validation (authenticated denial of existence)
 //! - RRSIG signature validation
-//! - Chain-of-trust validation from root to leaf
+//! - NSEC/NSEC3 proofs (authenticated denial of existence), see `denial`
+//!
+//! The chain of trust is built by the recursive resolver, which can ask for
+//! the DS and DNSKEY records it needs.
 //!
 //! ## Supported Algorithms
 //!
@@ -58,6 +60,9 @@ const DnssecAlgorithm = ResourceRecord.DnssecAlgorithm;
 const DigestType = ResourceRecord.DigestType;
 const Name = name_module.Name;
 const Type = types.Type;
+
+/// Proofs of non-existence from verified NSEC and NSEC3 records
+pub const denial = @import("denial.zig");
 
 /// DNSSEC validation result
 pub const ValidationResult = enum {
@@ -210,148 +215,6 @@ pub const Validator = struct {
             return false;
         }
         return constantTimeEql(digest[0..expected_len], ds.digest[0..expected_len]);
-    }
-
-    // =========================================================================
-    // NSEC Validation (RFC 4034 Section 4)
-    // =========================================================================
-
-    /// Validate NXDOMAIN using NSEC records
-    /// Returns true if the NSEC records prove the name doesn't exist
-    pub fn validateNxdomainWithNsec(
-        _: *Validator,
-        qname: []const u8,
-        nsec_records: []const ResourceRecord,
-        full_message: []const u8,
-    ) ValidationError!bool {
-        // Convert dotted-string qname to wire format for comparison with
-        // wire-format NSEC names (GAP-0067).
-        const qname_wire = dottedToWire(qname) catch return error.InvalidData;
-
-        for (nsec_records) |nsec_rr| {
-            if (nsec_rr.rtype != .nsec) continue;
-
-            const nsec = nsec_rr.parseNSEC(full_message) catch continue;
-
-            // Check if qname falls between this NSEC owner and next name
-            if (nameInNsecRange(qname_wire.slice(), nsec_rr.name.labels, nsec.next_domain.labels)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /// Validate NODATA using NSEC records
-    /// Returns true if the NSEC records prove the type doesn't exist
-    pub fn validateNodataWithNsec(
-        _: *Validator,
-        qname: []const u8,
-        qtype: Type,
-        nsec_records: []const ResourceRecord,
-        full_message: []const u8,
-    ) ValidationError!bool {
-        // Convert dotted-string qname to wire format for comparison with
-        // wire-format NSEC owner names (GAP-0066).
-        const qname_wire = dottedToWire(qname) catch return error.InvalidData;
-
-        for (nsec_records) |nsec_rr| {
-            if (nsec_rr.rtype != .nsec) continue;
-
-            // NSEC must match the query name exactly (case-insensitive per RFC 4034 Section 6.1)
-            if (!wireNamesEqlInsensitive(nsec_rr.name.labels, qname_wire.slice())) continue;
-
-            const nsec = nsec_rr.parseNSEC(full_message) catch continue;
-
-            // Check that the queried type is NOT in the type bitmap
-            if (!ResourceRecord.hasTypeInBitmap(nsec.type_bitmaps, qtype)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    // =========================================================================
-    // NSEC3 Validation (RFC 5155)
-    // =========================================================================
-
-    /// Validate NXDOMAIN using NSEC3 records
-    pub fn validateNxdomainWithNsec3(
-        self: *Validator,
-        qname: []const u8,
-        nsec3_records: []const ResourceRecord,
-    ) ValidationError!bool {
-        if (nsec3_records.len == 0) return false;
-
-        // Get NSEC3 parameters from first record
-        const first_nsec3 = nsec3_records[0].parseNSEC3() catch return error.InvalidData;
-
-        // Convert dotted-string qname to wire format per RFC 5155 (GAP-0068).
-        const qname_wire = dottedToWire(qname) catch return error.InvalidData;
-
-        // Hash the query name (wire format)
-        const qname_hash = try self.computeNsec3Hash(
-            qname_wire.slice(),
-            first_nsec3.hash_algorithm,
-            first_nsec3.iterations,
-            first_nsec3.salt,
-        );
-
-        // Find covering NSEC3 record
-        for (nsec3_records) |nsec3_rr| {
-            if (nsec3_rr.rtype != .nsec3) continue;
-
-            const nsec3 = nsec3_rr.parseNSEC3() catch continue;
-
-            // Check if hash falls in the range covered by this NSEC3
-            if (hashInNsec3Range(&qname_hash, nsec3_rr.name.labels, nsec3.next_hashed_owner)) {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    /// Validate NODATA using NSEC3 records
-    pub fn validateNodataWithNsec3(
-        self: *Validator,
-        qname: []const u8,
-        qtype: Type,
-        nsec3_records: []const ResourceRecord,
-    ) ValidationError!bool {
-        if (nsec3_records.len == 0) return false;
-
-        // Get NSEC3 parameters from first record
-        const first_nsec3 = nsec3_records[0].parseNSEC3() catch return error.InvalidData;
-
-        // Convert dotted-string qname to wire format per RFC 5155 (GAP-0068).
-        const qname_wire = dottedToWire(qname) catch return error.InvalidData;
-
-        // Hash the query name (wire format)
-        const qname_hash = try self.computeNsec3Hash(
-            qname_wire.slice(),
-            first_nsec3.hash_algorithm,
-            first_nsec3.iterations,
-            first_nsec3.salt,
-        );
-
-        // Find matching NSEC3 record
-        for (nsec3_records) |nsec3_rr| {
-            if (nsec3_rr.rtype != .nsec3) continue;
-
-            const nsec3 = nsec3_rr.parseNSEC3() catch continue;
-
-            // Extract and decode hash from owner name (base32hex -> raw bytes)
-            const decoded = decodeNsec3OwnerHash(nsec3_rr.name.labels) catch continue;
-            const owner_hash = decoded.data[0..decoded.len];
-            if (!std.mem.eql(u8, &qname_hash, owner_hash)) continue;
-
-            // Found matching NSEC3, check type bitmap
-            if (!ResourceRecord.hasTypeInBitmap(nsec3.type_bitmaps, qtype)) {
-                return true;
-            }
-        }
-
-        return false;
     }
 
     // =========================================================================
@@ -554,198 +417,51 @@ pub const Validator = struct {
             else => return error.UnsupportedAlgorithm,
         }
     }
+};
 
-    // =========================================================================
-    // Chain of Trust Validation (RFC 4035 Section 5)
-    // =========================================================================
+/// Most NSEC3 iterations that are computed. RFC 9276 Section 3.1 asks for 0;
+/// without a limit one record could ask for 65535.
+pub const max_nsec3_iterations: u16 = 150;
 
-    /// Validate a complete chain of trust from root to leaf.
-    ///
-    /// WARNING — STANDALONE / EXPERIMENTAL API. This function is NOT used by
-    /// the resolver path and has known fail-open behaviors: it can return
-    /// `.secure` based on DNSKEY/DS presence without RRSIG verification over
-    /// the DS RRset or denial-of-existence (NSEC/NSEC3) records
-    /// (SEC-A3/#292, SEC-A2/#291, SEC-A8/#297). Do NOT rely on it for
-    /// security decisions. Consumers should use the resolver's in-path
-    /// validation instead (`RecursiveResolver` with `dnssec=true` plus
-    /// configured trust anchors), which only returns `.secure` after a
-    /// verified covering RRSIG over the answer RRset with key-tag,
-    /// signer-bailiwick, and wildcard-labels enforcement.
-    pub fn validateChainOfTrust(
-        self: *Validator,
-        target_zone: []const u8,
-        dnskey_rrsets: []const DnskeyRrset,
-        ds_records: []const ResourceRecord,
-        full_message: []const u8,
-    ) ValidationError!ValidationResult {
-        // Start from trust anchor
-        if (self.trust_anchors.items.len == 0) {
-            return .indeterminate;
-        }
-
-        // Convert target_zone to wire format for owner-name validation (SEC-AUDIT-11).
-        const target_wire = dottedToWire(target_zone) catch return .bogus;
-
-        // For each zone in the path from root to target:
-        // 1. Verify DNSKEY RRset is signed by trusted key
-        // 2. Verify DS record in parent matches child DNSKEY
-        // 3. Move to child zone
-
-        var trusted_key: ?DnskeyData = null;
-
-        for (dnskey_rrsets) |rrset| {
-            // SEC-AUDIT-11: Verify that DNSKEY records in this RRset belong
-            // to the expected zone. At each delegation step, the owner name
-            // must be an ancestor of (or equal to) the target zone. A key
-            // from an unrelated zone must cause validation failure.
-            for (rrset.keys) |key_rr| {
-                if (!isNameInZone(key_rr.name.labels, target_wire.slice())) {
-                    return .bogus;
-                }
-            }
-
-            // Verify DNSKEY RRset signature
-            if (trusted_key) |key| {
-                // Find RRSIG for DNSKEY
-                const rrsig = findRrsig(rrset.rrsigs, .dnskey, full_message) orelse return .bogus;
-                const rrsig_data = rrsig.parseRRSIG(full_message) catch return .bogus;
-
-                const valid = self.verifyRrsig(rrsig_data, rrset.keys, key) catch return .bogus;
-                if (!valid) return .bogus;
-            } else {
-                // Use trust anchor for root
-                // Verify root DNSKEY matches trust anchor
-                const matches = self.verifyTrustAnchor(rrset.keys) catch return .bogus;
-                if (!matches) return .bogus;
-            }
-
-            // Find KSK for this zone
-            for (rrset.keys) |key_rr| {
-                const key_data = key_rr.parseDNSKEY() catch continue;
-                if (key_data.isKsk()) {
-                    trusted_key = key_data;
-                    break;
-                }
-            }
-
-            // Verify DS in parent matches this DNSKEY
-            for (ds_records) |ds_rr| {
-                if (ds_rr.rtype != .ds) continue;
-
-                const ds = ds_rr.parseDS() catch continue;
-                for (rrset.keys) |key_rr| {
-                    const key_data = key_rr.parseDNSKEY() catch continue;
-                    const matches = self.verifyDsMatch(
-                        key_data,
-                        key_rr.rdata,
-                        key_rr.name.labels,
-                        ds,
-                    ) catch continue;
-                    if (matches) {
-                        trusted_key = key_data;
-                        break;
-                    }
-                }
-            }
-        }
-
-        return if (trusted_key != null) .secure else .bogus;
+/// Compute NSEC3 hash of a name in canonical form (RFC 5155 Section 5)
+pub fn computeNsec3Hash(
+    name: []const u8,
+    hash_algorithm: ResourceRecord.Nsec3HashAlgorithm,
+    iterations: u16,
+    salt: []const u8,
+) ValidationError![20]u8 {
+    if (hash_algorithm != .sha1) {
+        return error.UnsupportedAlgorithm;
     }
 
-    /// Verify DNSKEY matches a trust anchor
-    fn verifyTrustAnchor(self: *Validator, dnskeys: []const ResourceRecord) !bool {
-        for (self.trust_anchors.items) |anchor| {
-            for (dnskeys) |key_rr| {
-                const key_data = key_rr.parseDNSKEY() catch continue;
-
-                if (anchor.is_dnskey) {
-                    // Compare DNSKEY directly
-                    if (std.mem.eql(u8, key_rr.rdata, anchor.data)) {
-                        return true;
-                    }
-                } else {
-                    // Anchor is DS, compute digest and compare
-                    const computed_tag = ResourceRecord.calculateKeyTag(key_rr.rdata);
-                    if (computed_tag != anchor.key_tag) continue;
-                    if (key_data.algorithm != anchor.algorithm) continue;
-
-                    const digest_type = anchor.digest_type orelse continue;
-                    const expected_len = dsDigestLength(digest_type) orelse continue;
-
-                    // Require exact digest length match to prevent truncation bypass
-                    if (anchor.data.len != expected_len) continue;
-
-                    const digest = computeDsDigest(
-                        key_rr.name.labels,
-                        key_rr.rdata,
-                        digest_type,
-                    ) orelse continue;
-
-                    // Use constant-time comparison to prevent timing side-channels
-                    if (constantTimeEql(digest[0..expected_len], anchor.data[0..expected_len])) {
-                        return true;
-                    }
-                }
-            }
-        }
-        return false;
+    if (iterations > max_nsec3_iterations) {
+        return error.UnsupportedAlgorithm;
     }
 
-    /// Compute NSEC3 hash of a name
-    fn computeNsec3Hash(
-        self: *Validator,
-        name: []const u8,
-        hash_algorithm: ResourceRecord.Nsec3HashAlgorithm,
-        iterations: u16,
-        salt: []const u8,
-    ) ValidationError![20]u8 {
-        _ = self;
+    // Initial hash: H(name || salt)
+    // fips-exempt: non-security — NSEC3 (RFC 5155 §5) defines exactly one
+    // hash algorithm: SHA-1 (algorithm 1). It is mandated by the wire
+    // protocol for authenticated denial of existence, is not an
+    // authentication/signature primitive, and the seam provides no SHA-1.
+    // Stays std in both modes; the 20-byte iterated digest must remain
+    // byte-identical.
+    var hasher = std.crypto.hash.Sha1.init(.{});
+    hasher.update(name);
+    hasher.update(salt);
+    var digest = hasher.finalResult();
 
-        if (hash_algorithm != .sha1) {
-            return error.UnsupportedAlgorithm;
-        }
-
-        // RFC 9276 Section 3.1 recommends 0 iterations; cap at 150 per
-        // RFC 5155 guidance and common resolver practice (Unbound uses 150).
-        // Without a cap, an attacker-crafted NSEC3 record with 65535
-        // iterations could cause a CPU denial-of-service.
-        const max_nsec3_iterations: u16 = 150;
-        if (iterations > max_nsec3_iterations) {
-            return error.UnsupportedAlgorithm;
-        }
-
-        // Initial hash: H(name || salt)
-        // fips-exempt: non-security — NSEC3 (RFC 5155 §5) defines exactly one
-        // hash algorithm: SHA-1 (algorithm 1). It is mandated by the wire
-        // protocol for authenticated denial of existence, is not an
-        // authentication/signature primitive, and the seam provides no SHA-1.
-        // Stays std in both modes; the 20-byte iterated digest must remain
-        // byte-identical.
-        var hasher = std.crypto.hash.Sha1.init(.{});
-        hasher.update(name);
+    // Iterate: H(digest || salt)
+    var i: u16 = 0;
+    while (i < iterations) : (i += 1) {
+        // fips-exempt: non-security — NSEC3 SHA-1 iteration (RFC 5155 §5); see above.
+        hasher = std.crypto.hash.Sha1.init(.{});
+        hasher.update(&digest);
         hasher.update(salt);
-        var digest = hasher.finalResult();
-
-        // Iterate: H(digest || salt)
-        var i: u16 = 0;
-        while (i < iterations) : (i += 1) {
-            // fips-exempt: non-security — NSEC3 SHA-1 iteration (RFC 5155 §5); see above.
-            hasher = std.crypto.hash.Sha1.init(.{});
-            hasher.update(&digest);
-            hasher.update(salt);
-            digest = hasher.finalResult();
-        }
-
-        return digest;
+        digest = hasher.finalResult();
     }
-};
 
-/// DNSKEY RRset with associated RRSIGs
-pub const DnskeyRrset = struct {
-    zone: []const u8,
-    keys: []const ResourceRecord,
-    rrsigs: []const ResourceRecord,
-};
+    return digest;
+}
 
 // =========================================================================
 // Helper Functions
@@ -753,81 +469,6 @@ pub const DnskeyRrset = struct {
 
 /// Maximum wire-format DNS name length per RFC 1035 Section 2.3.4.
 const max_wire_name_len = 255;
-
-/// Result of dottedToWire conversion: wire-format bytes in a stack buffer.
-const WireName = struct {
-    data: [max_wire_name_len]u8,
-    len: usize,
-
-    /// Return a slice of the wire-format name.
-    fn slice(self: *const WireName) []const u8 {
-        return self.data[0..self.len];
-    }
-};
-
-/// Convert a dotted-string DNS name (e.g., "example.com") to wire format
-/// (e.g., "\x07example\x03com\x00").
-///
-/// Edge cases:
-///   - Root "." or empty "" both produce "\x00" (the root label).
-///   - Trailing dot is tolerated: "example.com." is the same as "example.com".
-///
-/// Returns error.InvalidData if a label exceeds 63 bytes or the total
-/// wire-format name exceeds 255 bytes.
-fn dottedToWire(dotted: []const u8) error{InvalidData}!WireName {
-    var result = WireName{ .data = undefined, .len = 0 };
-
-    // Handle root / empty
-    if (dotted.len == 0 or (dotted.len == 1 and dotted[0] == '.')) {
-        result.data[0] = 0;
-        result.len = 1;
-        return result;
-    }
-
-    var pos: usize = 0; // position in output buffer
-    var src: usize = 0; // position in input string
-
-    while (src < dotted.len) {
-        // Find end of this label (next '.' or end of string)
-        var label_end = src;
-        while (label_end < dotted.len and dotted[label_end] != '.') {
-            label_end += 1;
-        }
-
-        const label_len = label_end - src;
-
-        // Skip empty label produced by trailing dot
-        if (label_len == 0) {
-            src = label_end + 1;
-            continue;
-        }
-
-        // Label must fit in 63 bytes (RFC 1035)
-        if (label_len > 63) return error.InvalidData;
-
-        // Check output buffer capacity: 1 (length) + label_len + 1 (root)
-        if (pos + 1 + label_len + 1 > max_wire_name_len) return error.InvalidData;
-
-        result.data[pos] = @intCast(label_len);
-        pos += 1;
-        @memcpy(result.data[pos..][0..label_len], dotted[src..label_end]);
-        pos += label_len;
-
-        src = label_end + 1; // skip the dot
-    }
-
-    // Terminate with root label
-    result.data[pos] = 0;
-    pos += 1;
-    result.len = pos;
-    return result;
-}
-
-/// Compare a wire-format DNS name with another wire-format DNS name,
-/// case-insensitively. Returns true if they represent the same DNS name.
-fn wireNamesEqlInsensitive(a: []const u8, b: []const u8) bool {
-    return compareDnsNames(a, b) == .eq;
-}
 
 /// Count owner-name labels for RRSIG labels-field validation
 /// (RFC 4034 Section 3.1.3). The root label does not count, and a leftmost
@@ -872,37 +513,6 @@ fn buildWildcardOwner(
     buf[pos] = 0;
     pos += 1;
     return buf[0..pos];
-}
-
-/// Check whether `name` (wire format) is equal to or a subdomain of `zone`
-/// (wire format). Used for defense-in-depth zone validation: a DNSKEY with
-/// owner "evil.com" must not be accepted when validating "example.com".
-///
-/// The root zone ("\x00") is considered an ancestor of all names.
-fn isNameInZone(name: []const u8, zone: []const u8) bool {
-    // Extract labels for both names.
-    const name_labels = extractWireLabels(name, 128) catch return false;
-    const zone_labels = extractWireLabels(zone, 128) catch return false;
-
-    // Root zone is ancestor of everything
-    if (zone_labels.count == 0) return true;
-
-    // name must have at least as many labels as zone
-    if (name_labels.count < zone_labels.count) return false;
-
-    // Compare zone labels (from root) against the rightmost labels of name.
-    // Labels are stored leaf-to-root, so zone_labels.items[count-1] is the
-    // root-most label, and we compare from there.
-    var i: usize = 0;
-    while (i < zone_labels.count) : (i += 1) {
-        const name_label = name_labels.items[name_labels.count - 1 - i];
-        const zone_label = zone_labels.items[zone_labels.count - 1 - i];
-        if (compareLabelsCaseInsensitive(name_label, zone_label) != .eq) {
-            return false;
-        }
-    }
-
-    return true;
 }
 
 fn updateDsHash(stream: *backend.HashStream, input: []const u8) anyerror!void {
@@ -1177,23 +787,6 @@ fn canonicalRdata(arena: std.mem.Allocator, rr: ResourceRecord, message: ?[]cons
     return out.items;
 }
 
-/// Check if a name falls within an NSEC range
-fn nameInNsecRange(name: []const u8, nsec_owner: []const u8, next_name: []const u8) bool {
-    // Name is covered if: owner < name < next
-    // Handle wrap-around for last NSEC (next < owner)
-    const cmp_owner = compareDnsNames(name, nsec_owner);
-    const cmp_next = compareDnsNames(name, next_name);
-    const wrap = compareDnsNames(next_name, nsec_owner) != .gt;
-
-    if (wrap) {
-        // Wrap-around case: name > owner OR name < next
-        return cmp_owner == .gt or cmp_next == .lt;
-    } else {
-        // Normal case: owner < name < next
-        return cmp_owner == .gt and cmp_next == .lt;
-    }
-}
-
 /// Compare two DNS names in canonical order per RFC 4034 Section 6.1.
 ///
 /// Names must be in wire format (length-prefixed labels terminated by a zero
@@ -1201,14 +794,14 @@ fn nameInNsecRange(name: []const u8, nsec_owner: []const u8, next_name: []const 
 /// (rightmost label) to the leaf (leftmost label), with case-insensitive
 /// byte comparison within each label. A name with fewer labels sorts before
 /// a name with more labels when all shared ancestor labels are equal.
-fn compareDnsNames(a: []const u8, b: []const u8) std.math.Order {
+/// A malformed or compressed name has no place in the order and is an error.
+pub fn compareDnsNames(a: []const u8, b: []const u8) error{InvalidData}!std.math.Order {
     // Extract labels from wire-format names into stack arrays.
     // Labels are stored leaf-first, so we reverse to compare root-first.
     const max_labels = 128;
 
-    // If extraction fails (malformed wire name), treat as zero labels.
-    const a_labels = extractWireLabels(a, max_labels) catch LabelList{ .items = undefined, .count = 0 };
-    const b_labels = extractWireLabels(b, max_labels) catch LabelList{ .items = undefined, .count = 0 };
+    const a_labels = try extractWireLabels(a, max_labels);
+    const b_labels = try extractWireLabels(b, max_labels);
 
     // Compare from root (last in array) to leaf (first in array).
     // a_labels and b_labels contain slices in leaf-to-root order,
@@ -1243,6 +836,7 @@ const LabelList = struct {
 ///   - A compression pointer (0xC0 prefix) is encountered (must not appear
 ///     in canonical wire names, RFC 4034 Section 6.2).
 ///   - A label length causes an out-of-bounds read.
+///   - The root label is missing.
 ///
 /// QR-NEW-01: The comptime max_labels parameter has been removed;
 /// LabelList.items is fixed at 128 which accommodates the DNS maximum of
@@ -1256,7 +850,7 @@ fn extractWireLabels(wire_name: []const u8, _max_labels: usize) error{InvalidDat
     var pos: usize = 0;
     while (pos < wire_name.len) {
         const label_len = wire_name[pos];
-        if (label_len == 0) break; // root label -- normal termination
+        if (label_len == 0) return labels; // root label
         // SEC-AUDIT-12: reject compression pointers in canonical names
         if (label_len >= 0xC0) return error.InvalidData;
         pos += 1;
@@ -1268,7 +862,7 @@ fn extractWireLabels(wire_name: []const u8, _max_labels: usize) error{InvalidDat
         }
         pos += label_len;
     }
-    return labels;
+    return error.InvalidData; // no root label
 }
 
 /// Compare two label byte sequences case-insensitively.
@@ -1285,24 +879,7 @@ fn compareLabelsCaseInsensitive(a: []const u8, b: []const u8) std.math.Order {
     return std.math.order(a.len, b.len);
 }
 
-/// Check if a hash falls within an NSEC3 range
-fn hashInNsec3Range(hash: []const u8, nsec3_owner: []const u8, next_hash: []const u8) bool {
-    // Extract and decode owner hash from NSEC3 owner name (base32hex -> raw bytes)
-    const decoded = decodeNsec3OwnerHash(nsec3_owner) catch return false;
-    const owner_hash = decoded.data[0..decoded.len];
-
-    const cmp_owner = std.mem.order(u8, hash, owner_hash);
-    const cmp_next = std.mem.order(u8, hash, next_hash);
-    const wrap = std.mem.order(u8, next_hash, owner_hash) != .gt;
-
-    if (wrap) {
-        return cmp_owner == .gt or cmp_next == .lt;
-    } else {
-        return cmp_owner == .gt and cmp_next == .lt;
-    }
-}
-
-const DecodedHash = struct {
+pub const DecodedHash = struct {
     data: [32]u8,
     len: usize,
 };
@@ -1314,7 +891,7 @@ const DecodedHash = struct {
 /// label from base32hex ASCII to raw binary bytes so that the result can
 /// be compared directly with the binary output of computeNsec3Hash and
 /// the binary next_hashed_owner field from NSEC3 RDATA.
-fn decodeNsec3OwnerHash(owner_name: []const u8) !DecodedHash {
+pub fn decodeNsec3OwnerHash(owner_name: []const u8) !DecodedHash {
     if (owner_name.len < 2) return error.InvalidData;
 
     const label_len = owner_name[0];
@@ -1367,7 +944,7 @@ fn base32hexDecodedLength(encoded_len: usize) usize {
 /// do not contribute to a full output byte) must cause a rejection. This
 /// prevents canonicalization issues where multiple encodings could decode
 /// to the same byte sequence.
-fn base32hexDecode(encoded: []const u8, dest: []u8) !void {
+pub fn base32hexDecode(encoded: []const u8, dest: []u8) !void {
     var bit_buffer: u32 = 0;
     var bits_in_buffer: u5 = 0;
     var dest_idx: usize = 0;
@@ -1428,18 +1005,6 @@ fn base32hexEncode(data: *const [20]u8) [32]u8 {
     return result;
 }
 
-/// Find RRSIG record covering a specific type
-fn findRrsig(rrsigs: []const ResourceRecord, covered_type: Type, full_message: []const u8) ?ResourceRecord {
-    for (rrsigs) |rrsig| {
-        if (rrsig.rtype != .rrsig) continue;
-        const rrsig_data = rrsig.parseRRSIG(full_message) catch continue;
-        if (rrsig_data.type_covered == covered_type) {
-            return rrsig;
-        }
-    }
-    return null;
-}
-
 // =========================================================================
 // Tests
 // =========================================================================
@@ -1496,10 +1061,10 @@ test "verifyEcdsaP256 with invalid key size" {
 
 test "compareDnsNames" {
     // Wire-format names: \x07example\x03com\x00
-    try std.testing.expectEqual(std.math.Order.eq, compareDnsNames("\x07example\x03com\x00", "\x07example\x03com\x00"));
-    try std.testing.expectEqual(std.math.Order.eq, compareDnsNames("\x07EXAMPLE\x03COM\x00", "\x07example\x03com\x00"));
-    try std.testing.expectEqual(std.math.Order.lt, compareDnsNames("\x03aaa\x03com\x00", "\x03bbb\x03com\x00"));
-    try std.testing.expectEqual(std.math.Order.gt, compareDnsNames("\x03bbb\x03com\x00", "\x03aaa\x03com\x00"));
+    try std.testing.expectEqual(std.math.Order.eq, try compareDnsNames("\x07example\x03com\x00", "\x07example\x03com\x00"));
+    try std.testing.expectEqual(std.math.Order.eq, try compareDnsNames("\x07EXAMPLE\x03COM\x00", "\x07example\x03com\x00"));
+    try std.testing.expectEqual(std.math.Order.lt, try compareDnsNames("\x03aaa\x03com\x00", "\x03bbb\x03com\x00"));
+    try std.testing.expectEqual(std.math.Order.gt, try compareDnsNames("\x03bbb\x03com\x00", "\x03aaa\x03com\x00"));
 }
 
 test "Validator.computeNsec3Hash" {
@@ -1507,7 +1072,7 @@ test "Validator.computeNsec3Hash" {
     defer validator.deinit();
 
     const salt = [_]u8{ 0xAA, 0xBB, 0xCC, 0xDD };
-    const hash = try validator.computeNsec3Hash("example.com", .sha1, 10, &salt);
+    const hash = try computeNsec3Hash("example.com", .sha1, 10, &salt);
     try std.testing.expectEqual(@as(usize, 20), hash.len);
 }
 
@@ -1567,132 +1132,21 @@ test "computeNsec3Hash: rejects iterations above cap of 150" {
     const salt = [_]u8{ 0xAA, 0xBB, 0xCC, 0xDD };
 
     // 150 iterations should succeed
-    const hash_150 = validator.computeNsec3Hash("example.com", .sha1, 150, &salt);
+    const hash_150 = computeNsec3Hash("example.com", .sha1, 150, &salt);
     try std.testing.expect(hash_150 != error.UnsupportedAlgorithm);
 
     // 151 iterations should be rejected
-    const hash_151 = validator.computeNsec3Hash("example.com", .sha1, 151, &salt);
+    const hash_151 = computeNsec3Hash("example.com", .sha1, 151, &salt);
     try std.testing.expectError(error.UnsupportedAlgorithm, hash_151);
 
     // Maximum u16 iterations should be rejected
-    const hash_max = validator.computeNsec3Hash("example.com", .sha1, 65535, &salt);
+    const hash_max = computeNsec3Hash("example.com", .sha1, 65535, &salt);
     try std.testing.expectError(error.UnsupportedAlgorithm, hash_max);
-}
-
-test "verifyTrustAnchor: rejects truncated digest (SEC-SCAN-09)" {
-    var validator = Validator.init(std.testing.allocator);
-    defer validator.deinit();
-
-    // Compute the real SHA-256 digest for the test DNSKEY
-    const owner_name: []const u8 = "\x07example\x03com\x00";
-    const dnskey_rdata = [_]u8{ 0x01, 0x01, 0x03, 0x08 } ++ [_]u8{0xAA} ** 32;
-    const full_digest = computeDsDigest(owner_name, &dnskey_rdata, .sha256).?;
-
-    // Add a trust anchor with a truncated digest (only 16 of 32 bytes).
-    // Before the fix, @min would cause this to match; after the fix it must not.
-    try validator.addTrustAnchor(.{
-        .zone = ".",
-        .key_tag = ResourceRecord.calculateKeyTag(&dnskey_rdata),
-        .algorithm = .rsasha256,
-        .digest_type = .sha256,
-        .data = full_digest[0..16], // truncated -- wrong length for SHA-256
-        .is_dnskey = false,
-    });
-
-    // Build a fake DNSKEY ResourceRecord
-    const key_rr = ResourceRecord{
-        .name = .{
-            .labels = owner_name,
-            .wire_length = owner_name.len,
-        },
-        .rtype = .dnskey,
-        .class = .in,
-        .ttl = 3600,
-        .rdlength = @intCast(dnskey_rdata.len),
-        .rdata = @constCast(&dnskey_rdata),
-        .wire_length = owner_name.len + 10 + dnskey_rdata.len,
-    };
-
-    const dnskeys = [_]ResourceRecord{key_rr};
-    const result = try validator.verifyTrustAnchor(&dnskeys);
-    // Must NOT match because anchor.data.len (16) != expected SHA-256 length (32)
-    try std.testing.expect(!result);
-}
-
-test "verifyTrustAnchor: accepts correct full-length digest" {
-    var validator = Validator.init(std.testing.allocator);
-    defer validator.deinit();
-
-    const owner_name: []const u8 = "\x07example\x03com\x00";
-    const dnskey_rdata = [_]u8{ 0x01, 0x01, 0x03, 0x08 } ++ [_]u8{0xAA} ** 32;
-    const full_digest = computeDsDigest(owner_name, &dnskey_rdata, .sha256).?;
-
-    // Add a trust anchor with the correct full-length digest (32 bytes for SHA-256)
-    try validator.addTrustAnchor(.{
-        .zone = ".",
-        .key_tag = ResourceRecord.calculateKeyTag(&dnskey_rdata),
-        .algorithm = .rsasha256,
-        .digest_type = .sha256,
-        .data = full_digest[0..32], // correct length for SHA-256
-        .is_dnskey = false,
-    });
-
-    const key_rr = ResourceRecord{
-        .name = .{
-            .labels = owner_name,
-            .wire_length = owner_name.len,
-        },
-        .rtype = .dnskey,
-        .class = .in,
-        .ttl = 3600,
-        .rdlength = @intCast(dnskey_rdata.len),
-        .rdata = @constCast(&dnskey_rdata),
-        .wire_length = owner_name.len + 10 + dnskey_rdata.len,
-    };
-
-    const dnskeys = [_]ResourceRecord{key_rr};
-    const result = try validator.verifyTrustAnchor(&dnskeys);
-    // Must match because digest is correct and full-length
-    try std.testing.expect(result);
 }
 
 // =========================================================================
 // GAP-0057 / GAP-0063: Compile-time API mismatch and case-sensitivity tests
 // =========================================================================
-
-test "GAP-0057: validateNxdomainWithNsec compiles and handles empty records" {
-    var validator = Validator.init(std.testing.allocator);
-    defer validator.deinit();
-
-    // Empty NSEC records should return false (name not proven non-existent)
-    const empty_records = [_]ResourceRecord{};
-    const empty_msg = [_]u8{};
-    const result = try validator.validateNxdomainWithNsec("example.com", &empty_records, &empty_msg);
-    try std.testing.expect(!result);
-}
-
-test "GAP-0057: validateNodataWithNsec compiles and handles empty records" {
-    var validator = Validator.init(std.testing.allocator);
-    defer validator.deinit();
-
-    const empty_records = [_]ResourceRecord{};
-    const empty_msg = [_]u8{};
-    const result = try validator.validateNodataWithNsec("example.com", .a, &empty_records, &empty_msg);
-    try std.testing.expect(!result);
-}
-
-test "GAP-0057: findRrsig compiles and handles empty slice" {
-    const empty_records = [_]ResourceRecord{};
-    const empty_msg = [_]u8{};
-    const result = findRrsig(&empty_records, .dnskey, &empty_msg);
-    try std.testing.expect(result == null);
-}
-
-test "GAP-0057: nameInNsecRange compiles with []const u8 args" {
-    // Ensure the function compiles correctly with wire-format []const u8 arguments
-    const result = nameInNsecRange("\x03bbb\x03com\x00", "\x03aaa\x03com\x00", "\x03ccc\x03com\x00");
-    try std.testing.expect(result);
-}
 
 test "canonicalName: lower case, complete, uncompressed" {
     var buf: [max_wire_name_len]u8 = undefined;
@@ -1703,33 +1157,6 @@ test "canonicalName: lower case, complete, uncompressed" {
     }
 }
 
-test "GAP-0057: validateChainOfTrust compiles with full_message parameter" {
-    var validator = Validator.init(std.testing.allocator);
-    defer validator.deinit();
-
-    // With no trust anchors, should return indeterminate
-    const empty_rrsets = [_]DnskeyRrset{};
-    const empty_ds = [_]ResourceRecord{};
-    const empty_msg = [_]u8{};
-    const result = try validator.validateChainOfTrust("example.com", &empty_rrsets, &empty_ds, &empty_msg);
-    try std.testing.expectEqual(ValidationResult.indeterminate, result);
-}
-
-test "GAP-0063: validateNodataWithNsec uses case-insensitive name comparison" {
-    // This test verifies that NSEC NODATA validation uses case-insensitive
-    // DNS name comparison (RFC 4034 Section 6.1), fixing GAP-0063.
-    var validator = Validator.init(std.testing.allocator);
-    defer validator.deinit();
-
-    // We cannot easily construct full NSEC records with valid rdata here,
-    // but we can verify the function compiles and the Name.eql method is
-    // used for comparison instead of std.mem.eql.
-    const empty_records = [_]ResourceRecord{};
-    const empty_msg = [_]u8{};
-    const result = try validator.validateNodataWithNsec("EXAMPLE.COM", .a, &empty_records, &empty_msg);
-    try std.testing.expect(!result);
-}
-
 // =========================================================================
 // GAP-0064: compareDnsNames — RFC 4034 Section 6.1 canonical ordering
 // =========================================================================
@@ -1738,14 +1165,14 @@ test "GAP-0064: compareDnsNames equal wire-format names" {
     // \x07example\x03com\x00 == \x07example\x03com\x00
     const a = "\x07example\x03com\x00";
     const b = "\x07example\x03com\x00";
-    try std.testing.expectEqual(std.math.Order.eq, compareDnsNames(a, b));
+    try std.testing.expectEqual(std.math.Order.eq, try compareDnsNames(a, b));
 }
 
 test "GAP-0064: compareDnsNames case-insensitive wire-format names" {
     // \x07EXAMPLE\x03COM\x00 == \x07example\x03com\x00
     const a = "\x07EXAMPLE\x03COM\x00";
     const b = "\x07example\x03com\x00";
-    try std.testing.expectEqual(std.math.Order.eq, compareDnsNames(a, b));
+    try std.testing.expectEqual(std.math.Order.eq, try compareDnsNames(a, b));
 }
 
 test "GAP-0064: compareDnsNames label-by-label from root (RFC 4034 canonical order)" {
@@ -1758,8 +1185,8 @@ test "GAP-0064: compareDnsNames label-by-label from root (RFC 4034 canonical ord
     const a_example_com = "\x01a\x07example\x03com\x00";
     const z_alpha_com = "\x01z\x05alpha\x03com\x00";
     // Canonical: z.alpha.com < a.example.com (because alpha < example at second level)
-    try std.testing.expectEqual(std.math.Order.gt, compareDnsNames(a_example_com, z_alpha_com));
-    try std.testing.expectEqual(std.math.Order.lt, compareDnsNames(z_alpha_com, a_example_com));
+    try std.testing.expectEqual(std.math.Order.gt, try compareDnsNames(a_example_com, z_alpha_com));
+    try std.testing.expectEqual(std.math.Order.lt, try compareDnsNames(z_alpha_com, a_example_com));
 }
 
 test "GAP-0064: compareDnsNames shorter name sorts before longer name with shared labels" {
@@ -1770,16 +1197,16 @@ test "GAP-0064: compareDnsNames shorter name sorts before longer name with share
     //   => example.com < a.example.com
     const example_com = "\x07example\x03com\x00";
     const a_example_com = "\x01a\x07example\x03com\x00";
-    try std.testing.expectEqual(std.math.Order.lt, compareDnsNames(example_com, a_example_com));
-    try std.testing.expectEqual(std.math.Order.gt, compareDnsNames(a_example_com, example_com));
+    try std.testing.expectEqual(std.math.Order.lt, try compareDnsNames(example_com, a_example_com));
+    try std.testing.expectEqual(std.math.Order.gt, try compareDnsNames(a_example_com, example_com));
 }
 
 test "GAP-0064: compareDnsNames root name sorts before everything" {
     // Root (\x00) sorts before any other name
     const root = "\x00";
     const example_com = "\x07example\x03com\x00";
-    try std.testing.expectEqual(std.math.Order.lt, compareDnsNames(root, example_com));
-    try std.testing.expectEqual(std.math.Order.gt, compareDnsNames(example_com, root));
+    try std.testing.expectEqual(std.math.Order.lt, try compareDnsNames(root, example_com));
+    try std.testing.expectEqual(std.math.Order.gt, try compareDnsNames(example_com, root));
 }
 
 test "GAP-0064: compareDnsNames same TLD different second level" {
@@ -1788,8 +1215,8 @@ test "GAP-0064: compareDnsNames same TLD different second level" {
     //   Second labels: aaa < bbb
     const aaa_com = "\x03aaa\x03com\x00";
     const bbb_com = "\x03bbb\x03com\x00";
-    try std.testing.expectEqual(std.math.Order.lt, compareDnsNames(aaa_com, bbb_com));
-    try std.testing.expectEqual(std.math.Order.gt, compareDnsNames(bbb_com, aaa_com));
+    try std.testing.expectEqual(std.math.Order.lt, try compareDnsNames(aaa_com, bbb_com));
+    try std.testing.expectEqual(std.math.Order.gt, try compareDnsNames(bbb_com, aaa_com));
 }
 
 test "GAP-0064: compareDnsNames different TLDs" {
@@ -1797,8 +1224,8 @@ test "GAP-0064: compareDnsNames different TLDs" {
     //   Root labels: com vs org => com < org
     const example_com = "\x07example\x03com\x00";
     const example_org = "\x07example\x03org\x00";
-    try std.testing.expectEqual(std.math.Order.lt, compareDnsNames(example_com, example_org));
-    try std.testing.expectEqual(std.math.Order.gt, compareDnsNames(example_org, example_com));
+    try std.testing.expectEqual(std.math.Order.lt, try compareDnsNames(example_com, example_org));
+    try std.testing.expectEqual(std.math.Order.gt, try compareDnsNames(example_org, example_com));
 }
 
 test "GAP-0064: compareDnsNames RFC 4034 Section 6.1 example ordering" {
@@ -1813,26 +1240,16 @@ test "GAP-0064: compareDnsNames RFC 4034 Section 6.1 example ordering" {
     const Z_a_example = "\x01Z\x01a\x07example\x00";
 
     // example < a.example
-    try std.testing.expectEqual(std.math.Order.lt, compareDnsNames(example, a_example));
+    try std.testing.expectEqual(std.math.Order.lt, try compareDnsNames(example, a_example));
     // a.example < yljkjljk.a.example
-    try std.testing.expectEqual(std.math.Order.lt, compareDnsNames(a_example, yljk_a_example));
+    try std.testing.expectEqual(std.math.Order.lt, try compareDnsNames(a_example, yljk_a_example));
     // yljkjljk.a.example < Z.a.example (y > z case-insensitively? No, y > z is false. y < z)
     // Actually: yljkjljk vs Z (case-insensitive z). y > z? No, y(0x79) < z(0x7a). Wait...
     // These share parent a.example. So compare first labels: yljkjljk vs Z (lowered: z).
     // y(0x79) < z(0x7A) => yljkjljk < z => yljkjljk.a.example < Z.a.example
-    try std.testing.expectEqual(std.math.Order.lt, compareDnsNames(yljk_a_example, Z_a_example));
+    try std.testing.expectEqual(std.math.Order.lt, try compareDnsNames(yljk_a_example, Z_a_example));
     // a.example < z.example (same parent 'example', compare labels: a < z)
-    try std.testing.expectEqual(std.math.Order.lt, compareDnsNames(a_example, z_example));
-}
-
-test "GAP-0064: nameInNsecRange works with canonical ordering" {
-    // Test that nameInNsecRange uses correct canonical ordering
-    // Setup: owner=aaa.example.com, next=zzz.example.com
-    // Name bbb.example.com should be in range
-    const owner = "\x03aaa\x07example\x03com\x00";
-    const next = "\x03zzz\x07example\x03com\x00";
-    const name = "\x03bbb\x07example\x03com\x00";
-    try std.testing.expect(nameInNsecRange(name, owner, next));
+    try std.testing.expectEqual(std.math.Order.lt, try compareDnsNames(a_example, z_example));
 }
 
 // =========================================================================
@@ -1882,36 +1299,6 @@ test "GAP-0065: decodeNsec3OwnerHash decodes known base32hex value" {
     }
 }
 
-test "GAP-0065: hashInNsec3Range works with decoded owner hash" {
-    // The computed hash (raw binary) and the NSEC3 owner hash (base32hex in wire name)
-    // must be comparable. After fixing extractNsec3OwnerHash to decode base32hex,
-    // hashInNsec3Range should correctly detect a hash in range.
-    //
-    // Setup: owner_hash=0x05...(20 bytes), next_hash=0x15...(20 bytes)
-    // Test hash=0x10...(20 bytes) should be in range.
-    var owner_hash_bytes: [20]u8 = undefined;
-    @memset(&owner_hash_bytes, 0x05);
-    var next_hash_bytes: [20]u8 = undefined;
-    @memset(&next_hash_bytes, 0x15);
-    var test_hash: [20]u8 = undefined;
-    @memset(&test_hash, 0x10);
-
-    // Encode owner_hash to base32hex for the wire-format owner name
-    const owner_b32 = base32hexEncode(&owner_hash_bytes);
-    var owner_name: [32 + 1 + 1]u8 = undefined;
-    owner_name[0] = 32;
-    @memcpy(owner_name[1..33], &owner_b32);
-    owner_name[33] = 0;
-
-    // hashInNsec3Range(hash, nsec3_owner_wire_name, next_hash_raw_bytes)
-    try std.testing.expect(hashInNsec3Range(&test_hash, &owner_name, &next_hash_bytes));
-
-    // Test hash outside range (0x01 < 0x05)
-    var outside_hash: [20]u8 = undefined;
-    @memset(&outside_hash, 0x01);
-    try std.testing.expect(!hashInNsec3Range(&outside_hash, &owner_name, &next_hash_bytes));
-}
-
 test "GAP-0065: base32hex encode-decode round-trip" {
     // Verify that encoding and then decoding produces the original bytes
     var original: [20]u8 = undefined;
@@ -1953,151 +1340,6 @@ test "GAP-0065: base32hex decode rejects invalid characters" {
 // =========================================================================
 // GAP-0066/0067/0068: dottedToWire conversion and NSEC/NSEC3 wire-format fixes
 // =========================================================================
-
-test "dottedToWire: converts simple domain" {
-    const wire = try dottedToWire("example.com");
-    try std.testing.expectEqualSlices(u8, "\x07example\x03com\x00", wire.slice());
-}
-
-test "dottedToWire: root domain" {
-    const wire = try dottedToWire(".");
-    try std.testing.expectEqualSlices(u8, "\x00", wire.slice());
-}
-
-test "dottedToWire: empty string produces root" {
-    const wire = try dottedToWire("");
-    try std.testing.expectEqualSlices(u8, "\x00", wire.slice());
-}
-
-test "dottedToWire: trailing dot is tolerated" {
-    const wire = try dottedToWire("example.com.");
-    try std.testing.expectEqualSlices(u8, "\x07example\x03com\x00", wire.slice());
-}
-
-test "dottedToWire: single label" {
-    const wire = try dottedToWire("localhost");
-    try std.testing.expectEqualSlices(u8, "\x09localhost\x00", wire.slice());
-}
-
-test "dottedToWire: deep subdomain" {
-    const wire = try dottedToWire("a.b.c.d.e");
-    try std.testing.expectEqualSlices(u8, "\x01a\x01b\x01c\x01d\x01e\x00", wire.slice());
-}
-
-test "dottedToWire: label too long (>63 bytes) returns error" {
-    // 64 'a' characters in a single label
-    const long_label = "a" ** 64 ++ ".com";
-    try std.testing.expectError(error.InvalidData, dottedToWire(long_label));
-}
-
-test "wireNamesEqlInsensitive: case-insensitive match" {
-    const a = "\x07EXAMPLE\x03COM\x00";
-    const b = "\x07example\x03com\x00";
-    try std.testing.expect(wireNamesEqlInsensitive(a, b));
-}
-
-test "wireNamesEqlInsensitive: mismatch" {
-    const a = "\x07example\x03com\x00";
-    const b = "\x07example\x03org\x00";
-    try std.testing.expect(!wireNamesEqlInsensitive(a, b));
-}
-
-test "GAP-0066: validateNodataWithNsec converts dotted qname to wire format" {
-    // Verify that validateNodataWithNsec correctly converts a dotted-string
-    // qname to wire format before comparing with the NSEC owner name.
-    var validator = Validator.init(std.testing.allocator);
-    defer validator.deinit();
-
-    const empty_records = [_]ResourceRecord{};
-    const empty_msg = [_]u8{};
-    const result = try validator.validateNodataWithNsec("example.com", .a, &empty_records, &empty_msg);
-    try std.testing.expect(!result);
-}
-
-test "GAP-0067: validateNxdomainWithNsec converts dotted qname to wire format" {
-    var validator = Validator.init(std.testing.allocator);
-    defer validator.deinit();
-
-    const empty_records = [_]ResourceRecord{};
-    const empty_msg = [_]u8{};
-    const result = try validator.validateNxdomainWithNsec("bbb.com", &empty_records, &empty_msg);
-    try std.testing.expect(!result);
-}
-
-test "GAP-0068: computeNsec3Hash uses wire format name" {
-    // Verify that computeNsec3Hash produces different results for dotted vs wire-format
-    // input, confirming the callers must convert first.
-    var validator = Validator.init(std.testing.allocator);
-    defer validator.deinit();
-
-    const salt = [_]u8{ 0xAA, 0xBB, 0xCC, 0xDD };
-
-    // Hash the wire-format name directly (what the fixed callers now do)
-    const wire = try dottedToWire("example.com");
-    const hash_wire = try validator.computeNsec3Hash(wire.slice(), .sha1, 0, &salt);
-
-    // Hash the dotted string directly (what the old code did -- wrong)
-    const hash_dotted = try validator.computeNsec3Hash("example.com", .sha1, 0, &salt);
-
-    // They must differ, proving the wire conversion matters
-    try std.testing.expect(!std.mem.eql(u8, &hash_wire, &hash_dotted));
-}
-
-// =========================================================================
-// SEC-AUDIT-11: validateChainOfTrust zone validation
-// =========================================================================
-
-test "SEC-AUDIT-11: validateChainOfTrust rejects DNSKEY with wrong owner name" {
-    var validator = Validator.init(std.testing.allocator);
-    defer validator.deinit();
-
-    // Add a DNSKEY trust anchor so we get past the indeterminate check
-    const owner_name: []const u8 = "\x07example\x03com\x00";
-    const dnskey_rdata = [_]u8{ 0x01, 0x01, 0x03, 0x08 } ++ [_]u8{0xAA} ** 32;
-    const full_digest = computeDsDigest(owner_name, &dnskey_rdata, .sha256).?;
-
-    try validator.addTrustAnchor(.{
-        .zone = ".",
-        .key_tag = ResourceRecord.calculateKeyTag(&dnskey_rdata),
-        .algorithm = .rsasha256,
-        .digest_type = .sha256,
-        .data = full_digest[0..32],
-        .is_dnskey = true,
-    });
-
-    // Create a DNSKEY RR with a wrong owner name (evil.com instead of example.com)
-    const wrong_owner: []const u8 = "\x04evil\x03com\x00";
-    const key_rr = ResourceRecord{
-        .name = .{
-            .labels = wrong_owner,
-            .wire_length = wrong_owner.len,
-        },
-        .rtype = .dnskey,
-        .class = .in,
-        .ttl = 3600,
-        .rdlength = @intCast(dnskey_rdata.len),
-        .rdata = @constCast(&dnskey_rdata),
-        .wire_length = wrong_owner.len + 10 + dnskey_rdata.len,
-    };
-
-    const rrset = DnskeyRrset{
-        .zone = "example.com",
-        .keys = &[_]ResourceRecord{key_rr},
-        .rrsigs = &[_]ResourceRecord{},
-    };
-
-    const empty_ds = [_]ResourceRecord{};
-    const empty_msg = [_]u8{};
-    const result = try validator.validateChainOfTrust(
-        "example.com",
-        &[_]DnskeyRrset{rrset},
-        &empty_ds,
-        &empty_msg,
-    );
-
-    // With the zone check, the mismatched owner should cause validation to fail
-    try std.testing.expect(result == .bogus);
-}
 
 // =========================================================================
 // SEC-AUDIT-12: extractWireLabels error handling
@@ -2163,62 +1405,13 @@ test "SEC-AUDIT-13: base32hexDecode accepts zero trailing bits" {
 // QR-NEW-02: compareDnsNames edge-case tests
 // =========================================================================
 
-test "QR-NEW-02: compareDnsNames with empty wire name" {
-    const empty: []const u8 = "";
+test "QR-NEW-02: compareDnsNames rejects malformed names" {
     const valid = "\x07example\x03com\x00";
-    // Both empty: equal
-    try std.testing.expectEqual(std.math.Order.eq, compareDnsNames(empty, empty));
-    // Empty vs valid: empty has fewer labels
-    try std.testing.expectEqual(std.math.Order.lt, compareDnsNames(empty, valid));
-    try std.testing.expectEqual(std.math.Order.gt, compareDnsNames(valid, empty));
-}
-
-test "QR-NEW-02: compareDnsNames with truncated wire name (no root)" {
-    // Wire name without root terminator: \x03com (missing \x00)
-    // extractWireLabels should return error for out-of-bounds
-    const truncated = "\x03com";
-    const valid = "\x07example\x03com\x00";
-    // truncated: label "com" length is 3, pos goes 0->1, need 1+3=4 bytes,
-    // but slice is only 4 bytes (0..3 inclusive), so pos+label_len = 4 which
-    // equals wire_name.len. Let me check: wire_name = [0x03, 'c', 'o', 'm']
-    // pos=0, label_len=3, pos=1, 1+3=4 == 4 so NOT > so label is valid.
-    // Then pos=4, 4 >= 4 so loop ends. No root terminator but no error either.
-    // Actually this parses successfully with 1 label "com".
-    // So truncated has 1 label, valid has 2 labels with shared "com".
-    // Result: truncated (com) vs valid (example.com) -- com < example.com in
-    // canonical order because after matching "com" == "com", truncated has
-    // fewer labels (1 < 2).
-    const order = compareDnsNames(truncated, valid);
-    try std.testing.expectEqual(std.math.Order.lt, order);
-}
-
-test "QR-NEW-02: compareDnsNames with compression pointer in wire name" {
-    // Wire name with compression pointer: \x03com\xC0\x00
-    // Compression pointers should not appear in canonical names.
-    // extractWireLabels returns error for this case.
-    const with_pointer = [_]u8{ 0x03, 'c', 'o', 'm', 0xC0, 0x00 };
-    const valid = "\x07example\x03com\x00";
-    // Pointer causes error in extractWireLabels => 0 labels
-    const order = compareDnsNames(&with_pointer, valid);
-    try std.testing.expectEqual(std.math.Order.lt, order);
-}
-
-test "isNameInZone: name equals zone" {
-    const name = "\x07example\x03com\x00";
-    const zone = "\x07example\x03com\x00";
-    try std.testing.expect(isNameInZone(name, zone));
-}
-
-test "isNameInZone: name is subdomain of zone" {
-    const name = "\x03www\x07example\x03com\x00";
-    const zone = "\x07example\x03com\x00";
-    try std.testing.expect(isNameInZone(name, zone));
-}
-
-test "isNameInZone: name is not in zone" {
-    const name = "\x04evil\x03com\x00";
-    const zone = "\x07example\x03com\x00";
-    try std.testing.expect(!isNameInZone(name, zone));
+    // Empty, without the root label, compressed
+    for ([_][]const u8{ "", "\x03com", "\x03com\xc0\x00" }) |bad| {
+        try std.testing.expectError(error.InvalidData, compareDnsNames(bad, valid));
+        try std.testing.expectError(error.InvalidData, compareDnsNames(valid, bad));
+    }
 }
 
 // =========================================================================
@@ -2615,12 +1808,6 @@ test "GAP-0842: RSA rejects malformed RFC 3110 public keys" {
     );
 }
 
-test "isNameInZone: root zone matches everything" {
-    const name = "\x07example\x03com\x00";
-    const root = "\x00";
-    try std.testing.expect(isNameInZone(name, root));
-}
-
 test "A9 (#298): SHA-1 DS digests are rejected unless explicitly allowed" {
     const allocator = std.testing.allocator;
     var validator = Validator.init(allocator);
@@ -2729,4 +1916,8 @@ test "SONNY-8428: verifyDsMatch ignores the letter case of the owner" {
     try std.testing.expect(try validator.verifyDsMatch(dnskey, rdata, owner, ds));
     try std.testing.expect(try validator.verifyDsMatch(dnskey, rdata, "\x07eXAMPLE\x03Com\x00", ds));
     try std.testing.expectError(error.InvalidData, validator.verifyDsMatch(dnskey, rdata, "\xc0\x0c", ds));
+}
+
+test {
+    _ = denial;
 }

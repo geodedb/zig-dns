@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `parallel.parallelBatchQuery`, `parallel.parallelCachePrefetch`, `cache_prefetch.prefetchEntriesParallel` and `parallel.task_allocator`: they built query messages but sent none (SONNY-8428).
 - `parallel.parallelDnssecValidate` with its types and `dnssec.parallelValidateSignatures`: they checked the record structure only, not the signatures. Use `dnssec.Validator.verifyRrsig` (SONNY-8428).
+- `dnssec.Validator.validateNxdomainWithNsec`, `validateNodataWithNsec`, `validateNxdomainWithNsec3`, `validateNodataWithNsec3` and `validateChainOfTrust` with `dnssec.DnskeyRrset`: they covered a part of the proof only. `dnssec.denial` has the complete proofs of RFC 4035 Section 5.4 and RFC 5155 Section 8 for verified records; the recursive resolver builds the chain of trust (SONNY-8428).
 
 ### Fixed
 
