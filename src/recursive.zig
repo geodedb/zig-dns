@@ -1082,7 +1082,10 @@ pub const RecursiveResolver = struct {
         while (try ans_iter.next()) |rr| {
             if (rr.class != .in or !rr.name.eql(q.qname, response, response)) continue;
             // The message is gone when the entry is used
-            const rdata = try rr.expandRdata(self.allocator, response, .keep);
+            const rdata = rr.expandRdata(self.allocator, response, .keep) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidRdata => continue,
+            };
             defer self.allocator.free(rdata);
             try self.cache.putRecord(qname, rr.rtype, rr.class, rdata, rr.ttl);
         }
@@ -2843,4 +2846,43 @@ test "SONNY-8428: cached records need no message" {
     const entry = resolver.cache.get("example.com", .mx, .in).?;
     var records = dns_cache_mod.PackedRdataIterator.init(entry.rdata);
     try std.testing.expectEqualStrings("\x00\x0a\x04mail\x07example\x03com\x00", records.next().?);
+}
+
+/// A SOA record of the name asked, whose RDATA is longer than 65535 bytes once
+/// its names are written out, in front of an address. The message has the
+/// greatest length possible.
+fn respondLongSoa(query: []const u8, _: ServerAddress, allocator: std.mem.Allocator) error{OutOfMemory}![]u8 {
+    const long_name = ("\x3f" ++ "m" ** 63) ** 3 ++ "\x3d" ++ "m" ** 61 ++ "\x00";
+    const address = "\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x7f\x00\x00\x01";
+    const resp = try allocator.alloc(u8, 65535);
+    @memset(resp, 0);
+    @memcpy(resp[0..query.len], query);
+    resp[2] = 0x84; // QR=1, AA=1
+    resp[7] = 2; // ANCOUNT
+    const rdata = query.len + 12;
+    resp[query.len..][0..10].* = "\xc0\x0c\x00\x06\x00\x01\x00\x00\x00\x3c".*;
+    std.mem.writeInt(u16, resp[rdata - 2 ..][0..2], @intCast(resp.len - address.len - rdata), .big);
+    @memcpy(resp[rdata..][0..long_name.len], long_name);
+    std.mem.writeInt(u16, resp[rdata + long_name.len ..][0..2], @intCast(0xc000 | rdata), .big);
+    @memcpy(resp[resp.len - address.len ..], address);
+    return resp;
+}
+
+test "SONNY-8428: a record that cannot be cached does not affect the answer" {
+    const allocator = std.testing.allocator;
+    defer test_responder = null;
+    defer test_tcp_responder = null;
+    test_responder = respondTruncated;
+    test_tcp_responder = respondLongSoa;
+    test_replies = &.{.{ .name = "www.example.com", .qtype = .a, .ancount = 1, .records = test_address }};
+
+    var resolver = try RecursiveResolver.init(allocator, .{});
+    defer resolver.deinit();
+    const result = try resolver.resolve("www.example.com", .a);
+    defer allocator.free(result.answer.?);
+    try std.testing.expectEqual(ResolveStatus.success, result.status);
+    try std.testing.expectEqual(@as(usize, 65535), result.answer.?.len);
+    try std.testing.expect(resolver.cache.get("www.example.com", .soa, .in) == null);
+    // The other record is cached.
+    try std.testing.expect(resolver.cache.get("www.example.com", .a, .in) != null);
 }

@@ -40,6 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `HappyEyeballs.connect` counts only attempts under way toward `max_parallel_attempts`, so that every address gets its turn (SONNY-8428).
 - A `Cache` with `max_entries` 0 stores nothing, and the recursive resolver caches RDATA with its names written out (SONNY-8428).
 - `Config.loadFile` and `Config.hasChanged` compile with Zig 0.16, and the Config keeps the text its values point to (SONNY-8428).
+- Records whose RDATA is longer than 65535 bytes with its names written out, and SOA records with extra data, are not cached; `ResourceRecord.expandRdata` returns `error.InvalidRdata` for them (SONNY-8428).
 
 ## [0.1.31] - 2026-12-21
 

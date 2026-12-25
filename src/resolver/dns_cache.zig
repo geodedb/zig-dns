@@ -531,6 +531,8 @@ pub const DnsCache = struct {
     }
 
     fn putRecordWithKey(self: *Self, key: []const u8, rdata: []const u8, ttl: u32) !void {
+        // No record has longer RDATA
+        const rdata_len = std.math.cast(u16, rdata.len) orelse return;
         const now = self.clock.now();
 
         // Append to existing positive entry if present and not expired.
@@ -554,7 +556,7 @@ pub const DnsCache = struct {
                 // buffer is mutable: it was allocated by this cache.
                 if (needed <= old_cap) {
                     const buf = @constCast(old.ptr)[0..old_cap];
-                    std.mem.writeInt(u16, buf[old.len..][0..2], @intCast(rdata.len), .big);
+                    std.mem.writeInt(u16, buf[old.len..][0..2], rdata_len, .big);
                     @memcpy(buf[old.len + 2 ..][0..rdata.len], rdata);
                     handle.node_ptr.value.rdata = buf[0..needed];
                     handle.node_ptr.value.original_ttl = rrset_ttl;
@@ -567,7 +569,7 @@ pub const DnsCache = struct {
                 const buf = try self.allocator.alloc(u8, new_cap);
                 errdefer self.allocator.free(buf);
                 @memcpy(buf[0..old.len], old);
-                std.mem.writeInt(u16, buf[old.len..][0..2], @intCast(rdata.len), .big);
+                std.mem.writeInt(u16, buf[old.len..][0..2], rdata_len, .big);
                 @memcpy(buf[old.len + 2 ..][0..rdata.len], rdata);
 
                 // put evicts old entry (freeing old rdata via on_evict)
@@ -585,7 +587,7 @@ pub const DnsCache = struct {
         // New entry: single segment [u16 len][rdata]
         const buf = try self.allocator.alloc(u8, 2 + rdata.len);
         errdefer self.allocator.free(buf);
-        std.mem.writeInt(u16, buf[0..2], @intCast(rdata.len), .big);
+        std.mem.writeInt(u16, buf[0..2], rdata_len, .big);
         @memcpy(buf[2..][0..rdata.len], rdata);
 
         try self.entries.put(key, CacheEntry{
@@ -1124,4 +1126,18 @@ test "SONNY-8428: an RRset is cached as long as its shortest TTL" {
         try cache.putRecord("example.com.", .a, .in, &.{ 192, 0, 2, @intCast(i) }, ttl);
     }
     try std.testing.expectEqual(@as(u32, 60), cache.get("example.com.", .a, .in).?.original_ttl);
+}
+
+test "SONNY-8428: RDATA that is too long for a record is not cached" {
+    var mock_clock = clock_mod.MockClock.init();
+    var cache = DnsCache.init(std.testing.allocator, .{}, mock_clock.clock());
+    defer cache.deinit();
+    const rdata = [_]u8{0} ** 65536;
+    try cache.putRecord("a.example", .txt, .in, &rdata, 60);
+    try std.testing.expect(cache.get("a.example", .txt, .in) == null);
+    try cache.putRecord("a.example", .txt, .in, rdata[0..65535], 60);
+    try std.testing.expectEqual(@as(usize, 2 + 65535), cache.get("a.example", .txt, .in).?.rdata.len);
+    // The same with an entry that exists
+    try cache.putRecord("a.example", .txt, .in, &rdata, 60);
+    try std.testing.expectEqual(@as(usize, 2 + 65535), cache.get("a.example", .txt, .in).?.rdata.len);
 }

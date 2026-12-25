@@ -34,6 +34,8 @@ pub const Name = name_mod.Name;
 pub const Type = types_mod.Type;
 pub const Class = types_mod.Class;
 
+const max_rdata_length = std.math.maxInt(u16);
+
 /// Where the names are in the RDATA of the types that may compress them
 /// (RFC 3597 Section 4) or that have a canonical form with lower case names
 /// (RFC 4034 Section 6.2 as changed by RFC 6840 Section 5.1).
@@ -43,19 +45,19 @@ const RdataNames = struct {
     /// Character strings between the prefix and the first name
     strings: usize = 0,
     count: usize = 1,
-    /// Whether other data follows the last name
-    tail: bool = false,
+    /// Least and greatest length of the data after the last name
+    tail: [2]usize = .{ 0, 0 },
 
     fn of(rtype: Type) ?RdataNames {
         return switch (rtype.toInt()) {
             // NS, MD, MF, CNAME, MB, MG, MR, PTR, DNAME
             2, 3, 4, 5, 7, 8, 9, 12, 39 => .{},
-            6 => .{ .count = 2, .tail = true }, // SOA
+            6 => .{ .count = 2, .tail = .{ 20, 20 } }, // SOA
             14, 17 => .{ .count = 2 }, // MINFO, RP
             15, 18, 21, 36 => .{ .prefix = 2 }, // MX, AFSDB, RT, KX
-            24, 46 => .{ .prefix = 18, .tail = true }, // SIG, RRSIG
+            24, 46 => .{ .prefix = 18, .tail = .{ 0, max_rdata_length } }, // SIG, RRSIG
             26 => .{ .prefix = 2, .count = 2 }, // PX
-            30 => .{ .tail = true }, // NXT
+            30 => .{ .tail = .{ 0, max_rdata_length } }, // NXT
             33 => .{ .prefix = 6 }, // SRV
             35 => .{ .prefix = 4, .strings = 3 }, // NAPTR
             else => null,
@@ -194,7 +196,11 @@ pub const ResourceRecord = struct {
             try out.appendSlice(allocator, expanded);
             pos += name.wire_length;
         }
-        if (pos > self.rdata.len or (pos < self.rdata.len and !names.tail)) return error.InvalidRdata;
+        if (pos > self.rdata.len) return error.InvalidRdata;
+        const tail = self.rdata.len - pos;
+        if (tail < names.tail[0] or tail > names.tail[1]) return error.InvalidRdata;
+        // Written out, it can be longer than in any message.
+        if (out.items.len + tail > max_rdata_length) return error.InvalidRdata;
         try out.appendSlice(allocator, self.rdata[pos..]);
         return out.toOwnedSlice(allocator);
     }
@@ -2133,4 +2139,37 @@ test "SONNY-8428: names in the RDATA end within it" {
     try std.testing.expectError(error.UnexpectedEnd, (try ResourceRecord.parse(&soa, 0)).parseSOA(&soa));
     soa[10] = 22;
     _ = try (try ResourceRecord.parse(&soa, 0)).parseSOA(&soa);
+}
+
+test "SONNY-8428: expanded RDATA has a length that a record can have" {
+    const allocator = std.testing.allocator;
+    // A name of 255 bytes, and records of the root whose RDATA points to it
+    const long_name = ("\x3f" ++ "m" ** 63) ** 3 ++ "\x3d" ++ "m" ** 61 ++ "\x00";
+    const cases = [_]struct { Type, []const u8, usize, ?usize }{
+        // Type, RDATA up to the end of the names, bytes after them, result
+        .{ .soa, "\xc0\x00\xc0\x00", 20, 530 },
+        .{ .soa, "\xc0\x00\xc0\x00", 19, null },
+        .{ .soa, "\xc0\x00\xc0\x00", 21, null },
+        .{ .rrsig, "\x00" ** 18 ++ "\xc0\x00", 65535 - 18 - 255, 65535 },
+        .{ .rrsig, "\x00" ** 18 ++ "\xc0\x00", 65535 - 18 - 255 + 1, null },
+    };
+    for (cases) |case| {
+        const rtype, const names, const tail, const expected = case;
+        const start = long_name.len;
+        const message = try allocator.alloc(u8, start + 11 + names.len + tail);
+        defer allocator.free(message);
+        @memset(message, 0);
+        @memcpy(message[0..start], long_name);
+        std.mem.writeInt(u16, message[start + 1 ..][0..2], rtype.toInt(), .big);
+        std.mem.writeInt(u16, message[start + 9 ..][0..2], @intCast(names.len + tail), .big);
+        @memcpy(message[start + 11 ..][0..names.len], names);
+        const rr = try ResourceRecord.parse(message, start);
+        if (rr.expandRdata(allocator, message, .keep)) |rdata| {
+            defer allocator.free(rdata);
+            try std.testing.expectEqual(expected, rdata.len);
+        } else |err| {
+            try std.testing.expectEqual(error.InvalidRdata, err);
+            try std.testing.expectEqual(expected, null);
+        }
+    }
 }
