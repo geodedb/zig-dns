@@ -185,12 +185,17 @@ pub const PooledConnection = struct {
 
 /// Server identifier key
 pub const ServerKey = struct {
-    /// Server IP/hostname hash
+    /// Server IP/hostname hash, compared before the host itself
     host_hash: u64,
+    /// Server IP/hostname, up to the length of a DNS name
+    host: [max_host_length]u8,
+    host_length: usize,
     /// Server port
     port: u16,
     /// Transport type (tcp, dot, etc.)
     transport: TransportType,
+
+    const max_host_length = 255;
 
     pub const TransportType = enum(u8) {
         tcp,
@@ -200,7 +205,12 @@ pub const ServerKey = struct {
     };
 
     pub fn init(host: []const u8, port: u16, transport: TransportType) ServerKey {
+        const stored = host[0..@min(host.len, max_host_length)];
+        var host_buf = [_]u8{0} ** max_host_length;
+        @memcpy(host_buf[0..stored.len], stored);
         return .{
+            .host = host_buf,
+            .host_length = host.len,
             // fips-exempt: non-security — Wyhash is a non-cryptographic hashmap key, not a crypto op
             .host_hash = std.hash.Wyhash.hash(0, host),
             .port = port,
@@ -209,7 +219,8 @@ pub const ServerKey = struct {
     }
 
     pub fn eql(a: ServerKey, b: ServerKey) bool {
-        return a.host_hash == b.host_hash and a.port == b.port and a.transport == b.transport;
+        return a.host_hash == b.host_hash and a.port == b.port and a.transport == b.transport and
+            a.host_length == b.host_length and std.mem.eql(u8, &a.host, &b.host);
     }
 };
 
@@ -304,6 +315,7 @@ pub const ConnectionPool = struct {
         self.mutex.lock();
 
         const now = timeMilli();
+        self.removeUnusable(now);
 
         // GAP-0889: single O(N) walk computes both the reuse candidate and
         // the per-server connection count (previously a reuse scan plus a
@@ -356,6 +368,7 @@ pub const ConnectionPool = struct {
         // QC-NEW-02 TOCTOU fix: Re-check the connection limit now that
         // we hold the lock again. Another thread may have created a
         // connection for the same server while we were unlocked.
+        self.removeUnusable(now);
         // GAP-0889: the recheck count and the fallback reuse candidate are
         // computed in the same single walk.
         var recheck_count: u16 = 0;
@@ -421,7 +434,13 @@ pub const ConnectionPool = struct {
             conn.markQueryComplete(now, bytes_sent, bytes_recv);
             if (conn.state == .idle) {
                 self.stats.active_connections -|= 1;
-                self.stats.idle_connections += 1;
+                if (conn.isHealthy(self.config, now)) {
+                    self.stats.idle_connections += 1;
+                } else {
+                    // Too old to be used again
+                    conn.close();
+                    self.stats.connections_timed_out += 1;
+                }
             }
         } else {
             conn.stats.errors += 1;
@@ -445,25 +464,25 @@ pub const ConnectionPool = struct {
         handle.is_connected = true;
     }
 
-    /// Clean up idle/expired connections
+    /// Remove closed connections and close idle ones that have expired. Those
+    /// in use stay open; release() closes them if they are too old by then.
     pub fn cleanup(self: *Self) void {
         self.mutex.lock();
         defer self.mutex.unlock();
+        self.removeUnusable(timeMilli());
+    }
 
-        const now = timeMilli();
+    /// See cleanup(). Must be called while the mutex is held.
+    fn removeUnusable(self: *Self, now: i64) void {
         var i: usize = 0;
-
         while (i < self.connections.items.len) {
             const conn = &self.connections.items[i];
-
-            if (!conn.isHealthy(self.config, now)) {
+            if (conn.state == .idle and !conn.isHealthy(self.config, now)) {
                 conn.close();
-                if (conn.state == .idle) {
-                    self.stats.idle_connections -|= 1;
-                } else {
-                    self.stats.active_connections -|= 1;
-                }
+                self.stats.idle_connections -|= 1;
                 self.stats.connections_timed_out += 1;
+            }
+            if (conn.state == .closed) {
                 _ = self.connections.swapRemove(i);
             } else {
                 i += 1;
@@ -1349,4 +1368,57 @@ test "SONNY-8428: pooled query accepts a reply with other letter case" {
     var transport = try ctx.transport(std.testing.allocator);
     std.testing.allocator.free(try transport.query(testQuery(1), 1000));
     try std.testing.expectEqual(ConnectionState.idle, ctx.pool.connections.items[0].state);
+}
+
+/// Time before now, for the tests of the connection age.
+const test_past_ms = 1_000_000;
+
+test "SONNY-8428: acquire replaces idle connections that have expired" {
+    var pool = ConnectionPool.init(std.testing.allocator, .{ .max_connections_per_server = 2 });
+    defer pool.deinit();
+    const server = ServerKey.init("127.0.0.1", 53, .tcp);
+
+    const first = try pool.acquire(server, 1000);
+    const second = try pool.acquire(server, 1000);
+    pool.release(first, true, 0, 0);
+    pool.release(second, true, 0, 0);
+    for (pool.connections.items) |*conn| conn.last_used -= test_past_ms;
+
+    const third = try pool.acquire(server, 1000);
+    try std.testing.expectEqual(@as(usize, 1), pool.connections.items.len);
+    try std.testing.expectEqual(@as(u64, 2), pool.getStats().connections_timed_out);
+    // Failed connections do not stay in the list either.
+    pool.release(third, false, 0, 0);
+    const fourth = try pool.acquire(server, 1000);
+    defer pool.release(fourth, true, 0, 0);
+    try std.testing.expectEqual(@as(usize, 1), pool.connections.items.len);
+}
+
+test "SONNY-8428: cleanup leaves connections in use open" {
+    var pool = ConnectionPool.init(std.testing.allocator, .{});
+    defer pool.deinit();
+    const server = ServerKey.init("127.0.0.1", 53, .tcp);
+
+    const handle = try pool.acquire(server, 1000);
+    pool.connections.items[0].created_at -= test_past_ms;
+    pool.cleanup();
+    try std.testing.expectEqual(@as(usize, 1), pool.connections.items.len);
+    try std.testing.expectEqual(ConnectionState.active, pool.connections.items[0].state);
+
+    // It is closed when the caller is done with it.
+    pool.release(handle, true, 0, 0);
+    try std.testing.expectEqual(ConnectionState.closed, pool.connections.items[0].state);
+    pool.cleanup();
+    try std.testing.expectEqual(@as(usize, 0), pool.connections.items.len);
+    const stats = pool.getStats();
+    try std.testing.expectEqual(@as(u64, 1), stats.connections_timed_out);
+    try std.testing.expectEqual(@as(u32, 0), stats.active_connections + stats.idle_connections);
+}
+
+test "SONNY-8428: ServerKey compares the host itself" {
+    const key = ServerKey.init("192.0.2.1", 53, .tcp);
+    var other = ServerKey.init("192.0.2.2", 53, .tcp);
+    other.host_hash = key.host_hash;
+    try std.testing.expect(!key.eql(other));
+    try std.testing.expect(key.eql(ServerKey.init("192.0.2.1", 53, .tcp)));
 }
