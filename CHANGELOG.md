@@ -30,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Zone transfers write out compressed names in RDATA, and a message with fewer records than announced is `error.InvalidResponse`. New `ResourceRecord.expandRdata` and `Name.expandBuf` (SONNY-8428).
 - The zone file parser takes the first field of a line without leading blank as the owner in every case, rejects unknown fields before the type, and treats parentheses outside quotes as blanks (SONNY-8428).
 - `DnsCache.putNxdomainFromResponse` marks the denied name and the names below it, not the zone of the SOA; a SOA of a zone that cannot hold the name is ignored. An RRset is cached as long as its shortest TTL (SONNY-8428).
+- `ClientSubnet` keeps its address by value: `address` is `[16]u8` now. `encode` sets the bits after the prefix to zero (SONNY-8428).
 
 ## [0.1.31] - 2026-12-21
 

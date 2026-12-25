@@ -276,8 +276,9 @@ pub const ClientSubnet = struct {
     source_prefix_length: u8,
     /// Scope prefix length (bits of address for which response is valid)
     scope_prefix_length: u8,
-    /// Client address (truncated to source_prefix_length bits)
-    address: []const u8,
+    /// Client address from the first byte on. Only the first
+    /// source_prefix_length bits belong to the option.
+    address: [16]u8,
 
     const Self = @This();
 
@@ -314,12 +315,14 @@ pub const ClientSubnet = struct {
             return error.InvalidOptionData;
         }
 
-        return Self{
+        var self = Self{
             .family = family,
             .source_prefix_length = source_prefix_length,
             .scope_prefix_length = scope_prefix_length,
-            .address = data[4..][0..addr_bytes],
+            .address = @splat(0),
         };
+        @memcpy(self.address[0..addr_bytes], data[4..][0..addr_bytes]);
+        return self;
     }
 
     /// Encode Client Subnet option to wire format
@@ -338,6 +341,9 @@ pub const ClientSubnet = struct {
 
         if (addr_bytes > 0) {
             @memcpy(result[4..][0..addr_bytes], self.address[0..addr_bytes]);
+            // RFC 7871 Section 6: the bits after the prefix are zero
+            const unused: u3 = @intCast(addr_bytes * 8 - self.source_prefix_length);
+            result[total_len - 1] &= @as(u8, 0xff) << unused;
         }
 
         return result;
@@ -351,25 +357,23 @@ pub const ClientSubnet = struct {
         return serializeEdnsOption(allocator, .client_subnet, data);
     }
 
-    /// Create Client Subnet for IPv4 address
+    /// Create Client Subnet for IPv4 address. encode() rejects a prefix over 32.
     pub fn fromIPv4(addr: [4]u8, prefix_length: u8) Self {
-        const bytes_needed = (@as(usize, prefix_length) + 7) / 8;
         return Self{
             .family = .ipv4,
             .source_prefix_length = prefix_length,
             .scope_prefix_length = 0, // Set by server in response
-            .address = addr[0..bytes_needed],
+            .address = addr ++ [_]u8{0} ** 12,
         };
     }
 
-    /// Create Client Subnet for IPv6 address
+    /// Create Client Subnet for IPv6 address. encode() rejects a prefix over 128.
     pub fn fromIPv6(addr: [16]u8, prefix_length: u8) Self {
-        const bytes_needed = (@as(usize, prefix_length) + 7) / 8;
         return Self{
             .family = .ipv6,
             .source_prefix_length = prefix_length,
             .scope_prefix_length = 0, // Set by server in response
-            .address = addr[0..bytes_needed],
+            .address = addr,
         };
     }
 };
@@ -863,11 +867,11 @@ test "GAP-0872: ClientSubnet.parse validates prefix length before byte math" {
     // Boundary values remain accepted.
     const max_v4 = [_]u8{ 0x00, 0x01, 32, 0x00, 0xC0, 0xA8, 0x01, 0x02 };
     const ecs_v4 = try ClientSubnet.parse(&max_v4);
-    try std.testing.expectEqual(@as(usize, 4), ecs_v4.address.len);
+    try std.testing.expectEqualSlices(u8, max_v4[4..], ecs_v4.address[0..4]);
 
     const max_v6 = [_]u8{ 0x00, 0x02, 128, 0x00 } ++ [_]u8{0xAB} ** 16;
     const ecs_v6 = try ClientSubnet.parse(&max_v6);
-    try std.testing.expectEqual(@as(usize, 16), ecs_v6.address.len);
+    try std.testing.expectEqualSlices(u8, max_v6[4..], &ecs_v6.address);
 }
 
 test "GAP-0872: ClientSubnet.encode validates prefix length" {
@@ -877,7 +881,7 @@ test "GAP-0872: ClientSubnet.encode validates prefix length" {
         .family = .ipv4,
         .source_prefix_length = 250,
         .scope_prefix_length = 0,
-        .address = &[_]u8{},
+        .address = @splat(0),
     };
     try std.testing.expectError(error.InvalidPrefixLength, bad.encode(allocator));
 
@@ -885,7 +889,7 @@ test "GAP-0872: ClientSubnet.encode validates prefix length" {
         .family = .ipv6,
         .source_prefix_length = 129,
         .scope_prefix_length = 0,
-        .address = &[_]u8{},
+        .address = @splat(0),
     };
     try std.testing.expectError(error.InvalidPrefixLength, over_v6.encode(allocator));
 }
@@ -902,8 +906,7 @@ test "ClientSubnet.parse IPv4" {
     try std.testing.expectEqual(AddressFamily.ipv4, ecs.family);
     try std.testing.expectEqual(@as(u8, 24), ecs.source_prefix_length);
     try std.testing.expectEqual(@as(u8, 0), ecs.scope_prefix_length);
-    try std.testing.expectEqual(@as(usize, 3), ecs.address.len);
-    try std.testing.expectEqual(@as(u8, 0xC0), ecs.address[0]);
+    try std.testing.expectEqualSlices(u8, data[4..] ++ [_]u8{0} ** 13, &ecs.address);
 }
 
 test "ClientSubnet.parse IPv6" {
@@ -917,7 +920,7 @@ test "ClientSubnet.parse IPv6" {
     const ecs = try ClientSubnet.parse(&data);
     try std.testing.expectEqual(AddressFamily.ipv6, ecs.family);
     try std.testing.expectEqual(@as(u8, 64), ecs.source_prefix_length);
-    try std.testing.expectEqual(@as(usize, 8), ecs.address.len);
+    try std.testing.expectEqualSlices(u8, data[4..] ++ [_]u8{0} ** 8, &ecs.address);
 }
 
 test "ClientSubnet.parse rejects overflowing source_prefix_length (SEC-SR-3)" {
@@ -941,7 +944,7 @@ test "ClientSubnet.encode" {
         .family = .ipv4,
         .source_prefix_length = 24,
         .scope_prefix_length = 0,
-        .address = &[_]u8{ 0xC0, 0xA8, 0x01 },
+        .address = [_]u8{ 0xC0, 0xA8, 0x01 } ++ [_]u8{0} ** 13,
     };
 
     const encoded = try ecs.encode(allocator);
@@ -961,7 +964,7 @@ test "ClientSubnet.buildOption" {
         .family = .ipv4,
         .source_prefix_length = 24,
         .scope_prefix_length = 0,
-        .address = &[_]u8{ 0xC0, 0xA8, 0x01 },
+        .address = [_]u8{ 0xC0, 0xA8, 0x01 } ++ [_]u8{0} ** 13,
     };
 
     const option = try ecs.buildOption(allocator);
@@ -1094,4 +1097,39 @@ test "SEC-NEW-05: buildOption rejects data exceeding u16 max" {
 
     const result = buildOption(allocator, .cookie, big_data);
     try std.testing.expectError(error.OptionsTooLarge, result);
+}
+
+test "SONNY-8428: ClientSubnet owns its address and sends only the prefix" {
+    const allocator = std.testing.allocator;
+    const make = struct {
+        // Not inlined, so that its frame is gone when the option is encoded.
+        noinline fn v4(last: u8, prefix: u8) ClientSubnet {
+            return ClientSubnet.fromIPv4(.{ 192, 0, 2, last }, prefix);
+        }
+        noinline fn overwriteStack() void {
+            var bytes: [512]u8 = undefined;
+            for (&bytes) |*b| @as(*volatile u8, b).* = 0xee;
+        }
+    };
+    for ([_]struct { u8, []const u8 }{
+        .{ 32, "\x00\x01\x20\x00\xc0\x00\x02\xff" },
+        .{ 25, "\x00\x01\x19\x00\xc0\x00\x02\x80" },
+        .{ 24, "\x00\x01\x18\x00\xc0\x00\x02" },
+        .{ 1, "\x00\x01\x01\x00\x80" },
+        .{ 0, "\x00\x01\x00\x00" },
+    }) |case| {
+        const prefix, const expected = case;
+        const ecs = make.v4(255, prefix);
+        make.overwriteStack();
+        const encoded = try ecs.encode(allocator);
+        defer allocator.free(encoded);
+        try std.testing.expectEqualSlices(u8, expected, encoded);
+    }
+
+    const v6 = try ClientSubnet.fromIPv6([_]u8{0xff} ** 16, 57).encode(allocator);
+    defer allocator.free(v6);
+    try std.testing.expectEqualSlices(u8, "\x00\x02\x39\x00" ++ "\xff" ** 7 ++ "\x80", v6);
+
+    try std.testing.expectError(error.InvalidPrefixLength, ClientSubnet.fromIPv4(.{ 192, 0, 2, 1 }, 33).encode(allocator));
+    try std.testing.expectError(error.InvalidPrefixLength, ClientSubnet.fromIPv6([_]u8{0} ** 16, 129).encode(allocator));
 }
