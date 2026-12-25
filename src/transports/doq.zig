@@ -175,7 +175,9 @@ pub const DoQTransport = struct {
     pub fn deinit(self: *Self) void {
         if (self.quic_backend) |backend| {
             backend.close();
+            self.quic_backend = null;
         }
+        self.connected = false;
     }
 
     pub fn channel(self: *Self) Channel {
@@ -210,13 +212,14 @@ pub const DoQTransport = struct {
         const doq_msg = try prepareDoQMessage(self.allocator, wire_req);
         defer self.allocator.free(doq_msg);
 
-        // A reply that does not belong to the query is a protocol error, which
-        // ends the connection (RFC 9250 Section 4.3.3).
-        var mismatch = false;
-        defer if (mismatch) {
+        // After a failed exchange the state of the connection is unknown, and a
+        // reply that does not belong to the query is a protocol error, which
+        // ends the connection (RFC 9250 Section 4.3.3). The next query
+        // connects again.
+        errdefer {
             backend.close();
             self.connected = false;
-        };
+        }
 
         // Open stream and send
         const stream_id = try backend.openStream(doq_msg);
@@ -229,13 +232,14 @@ pub const DoQTransport = struct {
         // Validate framing, size, and message ID == 0 (RFC 9250).
         // GAP-0871: the live query path now applies the same checks as
         // the standalone parseDoQResponse, including the ID check.
-        mismatch = true;
         const msg = try parseDoQResponse(response_with_prefix);
         // Compare with the query as sent, whose ID is 0 (Section 4.2.1).
         if (!message_mod.isReplyTo(msg, doq_msg[2..])) return error.ResponseMismatch;
-        mismatch = false;
 
-        return try self.allocator.dupe(u8, msg);
+        // The caller gets the ID of its own query back.
+        const response = try self.allocator.dupe(u8, msg);
+        response[0..2].* = wire_req[0..2].*;
+        return response;
     }
 
     fn closeImpl(ctx: *anyopaque) void {
@@ -624,7 +628,9 @@ test "GAP-0871: queryImpl enforces response message ID == 0 (RFC 9250)" {
 
     const ok = try ch.query(test_query, 1000);
     defer allocator.free(ok);
-    try std.testing.expectEqualSlices(u8, &reply, ok);
+    // It comes back with the ID of the query.
+    try std.testing.expectEqualSlices(u8, test_query[0..2], ok[0..2]);
+    try std.testing.expectEqualSlices(u8, reply[2..], ok[2..]);
 }
 
 test "GAP-0854: DoQ init requires CA trust configuration" {
@@ -807,4 +813,48 @@ test "SONNY-8428: parseDoQResponse with a length prefix near the u16 limit" {
     @memset(largest, 0);
     @memset(largest[0..2], 0xff);
     try std.testing.expectEqual(DoQTransport.max_message_size, (try parseDoQResponse(largest)).len);
+}
+
+var test_close_calls: usize = 0;
+
+fn testCountClose(_: *anyopaque) void {
+    test_close_calls += 1;
+}
+
+test "SONNY-8428: DoQ connects again after a failed query and closes once" {
+    if (!feature_doq) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    var mock = MockQuicBackend.init(allocator);
+    defer mock.deinit();
+    var backend_vtable = MockQuicBackend.vtable;
+    backend_vtable.close = testCountClose;
+    test_close_calls = 0;
+
+    var doq_transport = try DoQTransport.init(allocator, .{
+        .server_name = "dns.example.com",
+        .addr = .{ .host = "1.2.3.4", .port = 853 },
+        .ca_pem = "test-ca",
+        .alpn_doq = "doq",
+    }, .{ .ctx = &mock, .vtable = &backend_vtable });
+    var ch = doq_transport.channel();
+
+    // No reply: the connection is not used any more.
+    try std.testing.expectError(error.Timeout, ch.query(test_query, 1000));
+    try std.testing.expect(!doq_transport.connected);
+    try std.testing.expectEqual(@as(usize, 1), test_close_calls);
+
+    // The reply has the ID of the caller's query.
+    var reply = test_query.*;
+    reply[0..2].* = .{ 0, 0 };
+    reply[2] |= 0x80;
+    try mock.addResponse(&reply);
+    const response = try ch.query(test_query, 1000);
+    defer allocator.free(response);
+    try std.testing.expectEqualSlices(u8, test_query[0..2], response[0..2]);
+
+    ch.close();
+    doq_transport.deinit();
+    try std.testing.expectEqual(@as(usize, 2), test_close_calls);
+    try std.testing.expectError(error.NoQuicBackend, ch.query(test_query, 1000));
 }

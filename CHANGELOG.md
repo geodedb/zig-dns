@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `dnssec.Validator` builds the canonical form of RFC 4034 Section 6: names in RDATA uncompressed and in lower case, records without duplicates, DS owner in lower case. Signature times are compared as serial numbers. `verifyRrsigInMessage` takes the message that compressed names refer to (SONNY-8428).
 - `RecursiveResolver` with `dnssec = true` builds the chain of trust from the trust anchors to the zone of the name (DS and DNSKEY lookups) and validates answers, aliases, wildcard answers and denials of existence. Unsigned data below a trust anchor is `error.DnssecValidationFailed` unless an insecure delegation is proven; `dnssec_strict` returns this error for every result that is not secure, also NXDOMAIN, NODATA and server errors. `ResolveResult.dnssec` is set for these results too (SONNY-8428).
 - `doq.parseDoQResponse` returns `error.InvalidResponse` for every length prefix that is longer than the data (SONNY-8428).
+- `DoQTransport` connects again after a failed query and returns responses with the ID of the query. `DoQTransport` and `DoHTransport` close their backend once, whether by `Channel.close` or by `deinit` (SONNY-8428).
 
 ## [0.1.31] - 2026-12-21
 

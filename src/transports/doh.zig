@@ -195,6 +195,7 @@ pub const DoHTransport = struct {
     pub fn deinit(self: *Self) void {
         if (self.http_backend) |backend| {
             backend.deinit();
+            self.http_backend = null;
         }
     }
 
@@ -900,4 +901,28 @@ test "SONNY-8428: DoH rejects a reply that does not match its query" {
             } else |err| try std.testing.expectEqual(error.ResponseMismatch, err);
         }
     }
+}
+
+var test_deinit_calls: usize = 0;
+
+fn testCountDeinit(_: *anyopaque) void {
+    test_deinit_calls += 1;
+}
+
+test "SONNY-8428: DoH releases its backend once" {
+    var mock = MockHttpBackend.init(std.testing.allocator);
+    defer mock.deinit();
+    var backend_vtable = mock.backend().vtable.*;
+    backend_vtable.deinit = testCountDeinit;
+    test_deinit_calls = 0;
+
+    var doh_transport = try DoHTransport.init(std.testing.allocator, .{
+        .uri = "https://dns.example.com/dns-query",
+        .ca_pem = "test-ca",
+    }, .{ .ctx = &mock, .vtable = &backend_vtable });
+    var ch = doh_transport.channel();
+    ch.close();
+    doh_transport.deinit();
+    try std.testing.expectEqual(@as(usize, 1), test_deinit_calls);
+    try std.testing.expectError(error.NoHttpBackend, ch.query(test_query, 1000));
 }
