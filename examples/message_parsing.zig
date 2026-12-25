@@ -142,7 +142,8 @@ pub fn main() !void {
         std.debug.print("      TC (truncated): {}\n", .{msg.header.tc});
         std.debug.print("      RD (recursion desired): {}\n", .{msg.header.rd});
         std.debug.print("      RA (recursion available): {}\n", .{msg.header.ra});
-        std.debug.print("      RCODE: {s}\n", .{@tagName(msg.header.rcode)});
+        var rcode_buf: [dns.types.value_name_len]u8 = undefined;
+        std.debug.print("      RCODE: {s}\n", .{dns.types.valueName(msg.header.rcode, "RCODE", &rcode_buf)});
         std.debug.print("      Questions: {d}\n", .{msg.header.qdcount});
         std.debug.print("      Answers: {d}\n", .{msg.header.ancount});
         std.debug.print("      Authority: {d}\n", .{msg.header.nscount});
@@ -158,10 +159,13 @@ pub fn main() !void {
         var count: usize = 0;
         while (try ans_iter.next()) |rr| {
             count += 1;
+            // Types and classes from the network need not have a name
+            var type_buf: [dns.types.value_name_len]u8 = undefined;
+            var class_buf: [dns.types.value_name_len]u8 = undefined;
             std.debug.print("      [{d}] Type: {s}, Class: {s}, TTL: {d}s\n", .{
                 count,
-                @tagName(rr.rtype),
-                @tagName(rr.class),
+                rr.rtype.nameBuf(&type_buf),
+                rr.class.nameBuf(&class_buf),
                 rr.ttl,
             });
 

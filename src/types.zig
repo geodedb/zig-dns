@@ -146,6 +146,11 @@ pub const Type = enum(u16) {
     pub fn toInt(self: Type) u16 {
         return @intFromEnum(self);
     }
+
+    /// The name of the type, or TYPE and its number (RFC 3597 Section 5).
+    pub fn nameBuf(self: Type, buf: *[value_name_len]u8) []const u8 {
+        return valueName(self, "TYPE", buf);
+    }
 };
 
 /// DNS Class Types (RFC 1035 Section 3.2.4)
@@ -172,7 +177,22 @@ pub const Class = enum(u16) {
     pub fn toInt(self: Class) u16 {
         return @intFromEnum(self);
     }
+
+    /// The name of the class, or CLASS and its number (RFC 3597 Section 5).
+    pub fn nameBuf(self: Class, buf: *[value_name_len]u8) []const u8 {
+        return valueName(self, "CLASS", buf);
+    }
 };
+
+/// Enough for a prefix and the number of a value without a name.
+pub const value_name_len = 16;
+
+/// The name of an enum value, or `prefix` and its number if it has none.
+/// Values from the network often have none, and `@tagName` needs one.
+pub fn valueName(value: anytype, comptime prefix: []const u8, buf: *[value_name_len]u8) []const u8 {
+    return std.enums.tagName(@TypeOf(value), value) orelse
+        std.fmt.bufPrint(buf, prefix ++ "{d}", .{@intFromEnum(value)}) catch unreachable;
+}
 
 /// DNS Operation Codes (RFC 1035 Section 4.1.1)
 pub const Opcode = enum(u4) {

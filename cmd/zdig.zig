@@ -470,6 +470,8 @@ fn writeSanitized(writer: anytype, bytes: []const u8) !void {
     }
 }
 
+const NameBuf = [dns.types.value_name_len]u8;
+
 /// Escape a string for JSON output (SEC-GAP-054: CWE-117)
 fn escapeJsonString(allocator: Allocator, input: []const u8) ![]u8 {
     var escape_count: usize = 0;
@@ -816,7 +818,8 @@ fn outputDigStyle(allocator: Allocator, writer: anytype, response: dns.message.M
         try writer.writeAll("\n; <<>> zdig 1.0 <<>> ");
         try writer.print("{s}", .{options.name});
         if (options.qtype != .a) {
-            try writer.print(" {s}", .{@tagName(options.qtype)});
+            var buf: NameBuf = undefined;
+            try writer.print(" {s}", .{options.qtype.nameBuf(&buf)});
         }
         try writer.writeAll("\n");
 
@@ -827,9 +830,11 @@ fn outputDigStyle(allocator: Allocator, writer: anytype, response: dns.message.M
         try writer.writeAll(";; Got answer:\n");
 
         // Header section
+        var opcode_buf: NameBuf = undefined;
+        var rcode_buf: NameBuf = undefined;
         try writer.print(";; ->>HEADER<<- opcode: {s}, status: {s}, id: {d}\n", .{
-            @tagName(header.opcode),
-            @tagName(header.rcode),
+            dns.types.valueName(header.opcode, "OPCODE", &opcode_buf),
+            dns.types.valueName(header.rcode, "RCODE", &rcode_buf),
             header.id,
         });
 
@@ -858,9 +863,11 @@ fn outputDigStyle(allocator: Allocator, writer: anytype, response: dns.message.M
             defer allocator.free(q_name);
             try writer.writeByte(';');
             try writeSanitized(writer, q_name);
+            var type_buf: NameBuf = undefined;
+            var class_buf: NameBuf = undefined;
             try writer.print(".\t\t\t{s}\t{s}\n", .{
-                @tagName(q.qclass),
-                @tagName(q.qtype),
+                q.qclass.nameBuf(&class_buf),
+                q.qtype.nameBuf(&type_buf),
             });
         }
         try writer.writeAll("\n");
@@ -927,10 +934,12 @@ fn outputResourceRecord(allocator: Allocator, writer: anytype, rr: dns.record.Re
     defer allocator.free(rr_name);
 
     try writeSanitized(writer, rr_name);
+    var type_buf: NameBuf = undefined;
+    var class_buf: NameBuf = undefined;
     try writer.print(".\t{d}\t{s}\t{s}\t", .{
         rr.ttl,
-        @tagName(rr.class),
-        @tagName(rr.rtype),
+        rr.class.nameBuf(&class_buf),
+        rr.rtype.nameBuf(&type_buf),
     });
     try outputRDataShort(allocator, writer, rr, data);
     try writer.writeAll("\n");
@@ -942,8 +951,9 @@ fn outputJson(allocator: Allocator, writer: anytype, response: dns.message.Messa
     // Header
     try writer.writeAll("  \"header\": {\n");
     try writer.print("    \"id\": {d},\n", .{response.header.id});
-    try writer.print("    \"opcode\": \"{s}\",\n", .{@tagName(response.header.opcode)});
-    try writer.print("    \"rcode\": \"{s}\",\n", .{@tagName(response.header.rcode)});
+    var header_buf: NameBuf = undefined;
+    try writer.print("    \"opcode\": \"{s}\",\n", .{dns.types.valueName(response.header.opcode, "OPCODE", &header_buf)});
+    try writer.print("    \"rcode\": \"{s}\",\n", .{dns.types.valueName(response.header.rcode, "RCODE", &header_buf)});
     try writer.print("    \"qr\": {s},\n", .{if (response.header.qr) "true" else "false"});
     try writer.print("    \"aa\": {s},\n", .{if (response.header.aa) "true" else "false"});
     try writer.print("    \"tc\": {s},\n", .{if (response.header.tc) "true" else "false"});
@@ -958,15 +968,14 @@ fn outputJson(allocator: Allocator, writer: anytype, response: dns.message.Messa
     while (try q_iter.next()) |q| {
         if (!q_first) try writer.writeAll(",\n");
         q_first = false;
-        const q_name = try q.qname.toString(allocator, data);
-        defer allocator.free(q_name);
-        // Escape qname for JSON (SEC-GAP-054: CWE-117)
-        const q_name_escaped = try escapeJsonString(allocator, q_name);
+        const q_name_escaped = try jsonName(allocator, q.qname, data);
         defer allocator.free(q_name_escaped);
+        var type_buf: NameBuf = undefined;
+        var class_buf: NameBuf = undefined;
         try writer.print("    {{\"name\": \"{s}\", \"type\": \"{s}\", \"class\": \"{s}\"}}", .{
             q_name_escaped,
-            @tagName(q.qtype),
-            @tagName(q.qclass),
+            q.qtype.nameBuf(&type_buf),
+            q.qclass.nameBuf(&class_buf),
         });
     }
     try writer.writeAll("\n  ],\n");
@@ -1008,21 +1017,34 @@ fn outputJson(allocator: Allocator, writer: anytype, response: dns.message.Messa
     try writer.writeAll("}\n");
 }
 
-fn outputJsonRR(allocator: Allocator, writer: anytype, rr: dns.record.ResourceRecord, data: []const u8) !void {
-    const rr_name = try rr.name.toString(allocator, data);
-    defer allocator.free(rr_name);
-    // Escape rr_name for JSON (SEC-GAP-054: CWE-117)
-    const rr_name_escaped = try escapeJsonString(allocator, rr_name);
-    defer allocator.free(rr_name_escaped);
+/// A name as the other formats print it, escaped for JSON (SEC-GAP-054: CWE-117)
+fn jsonName(allocator: Allocator, name: dns.name.Name, data: []const u8) ![]u8 {
+    const text = try name.toString(allocator, data);
+    defer allocator.free(text);
+    var sanitized: std.Io.Writer.Allocating = .init(allocator);
+    defer sanitized.deinit();
+    try writeSanitized(&sanitized.writer, text);
+    return escapeJsonString(allocator, sanitized.written());
+}
 
-    try writer.print("    {{\"name\": \"{s}\", \"type\": \"{s}\", \"class\": \"{s}\", \"ttl\": {d}, \"data\": \"", .{
+fn outputJsonRR(allocator: Allocator, writer: anytype, rr: dns.record.ResourceRecord, data: []const u8) !void {
+    const rr_name_escaped = try jsonName(allocator, rr.name, data);
+    defer allocator.free(rr_name_escaped);
+    var rdata: std.Io.Writer.Allocating = .init(allocator);
+    defer rdata.deinit();
+    try outputRDataShort(allocator, &rdata.writer, rr, data);
+    const rdata_escaped = try escapeJsonString(allocator, rdata.written());
+    defer allocator.free(rdata_escaped);
+    var type_buf: NameBuf = undefined;
+    var class_buf: NameBuf = undefined;
+
+    try writer.print("    {{\"name\": \"{s}\", \"type\": \"{s}\", \"class\": \"{s}\", \"ttl\": {d}, \"data\": \"{s}\"}}", .{
         rr_name_escaped,
-        @tagName(rr.rtype),
-        @tagName(rr.class),
+        rr.rtype.nameBuf(&type_buf),
+        rr.class.nameBuf(&class_buf),
         rr.ttl,
+        rdata_escaped,
     });
-    try outputRDataShort(allocator, writer, rr, data);
-    try writer.writeAll("\"}");
 }
 
 fn performTrace(allocator: Allocator, options: *const QueryOptions) !void {
@@ -1360,4 +1382,57 @@ test "SONNY-8428: zdig accepts only the reply that matches its query" {
             return error.TestUnexpectedResult;
         } else |err| try testing.expectEqual(error.ResponseMismatch, @as(anyerror, err));
     }
+}
+
+/// Reply with a question of the given type and class, and four records: one
+/// of an unknown type and class, TXT and CAA with quotes, and a name with a
+/// byte that is not ASCII.
+const test_reply = "\x12\x34\xff\x8f\x00\x01\x00\x04\x00\x00\x00\x00" ++ "\x01x\x00\xff\x00\x12\x34" ++
+    "\xc0\x0c\xff\x00\x12\x34\x00\x00\x00\x3c\x00\x02\xab\xcd" ++
+    "\xc0\x0c\x00\x10\x00\x01\x00\x00\x00\x3c\x00\x05\x04a\"\\\x1b" ++
+    "\xc0\x0c\x01\x01\x00\x01\x00\x00\x00\x3c\x00\x09\x00\x05issue\"b" ++
+    "\x02\xe9\"\x00\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\xc0\x00\x02\x01";
+
+test "SONNY-8428: zdig prints values without a name as numbers" {
+    var aw: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer aw.deinit();
+    const options = QueryOptions{ .name = "x", .qtype = dns.types.Type.fromInt(65280) };
+    try outputDigStyle(testing.allocator, &aw.writer, try dns.message.Message.parse(test_reply), test_reply, &options, 0, 0, test_reply.len);
+    for ([_][]const u8{
+        "zdig 1.0 <<>> x TYPE65280\n",
+        "opcode: OPCODE15, status: RCODE15,",
+        ";x.\t\t\tCLASS4660\tTYPE65280\n",
+        "x.\t60\tCLASS4660\tTYPE65280\t\\# 2 abcd\n",
+        "x.\t60\tin\ttxt\t\"a\\\"\\\\\\027\"\n",
+    }) |line| {
+        errdefer std.debug.print("missing: {s}in: {s}\n", .{ line, aw.written() });
+        try testing.expect(std.mem.indexOf(u8, aw.written(), line) != null);
+    }
+}
+
+test "SONNY-8428: zdig writes valid JSON for all records" {
+    var aw: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer aw.deinit();
+    try outputJson(testing.allocator, &aw.writer, try dns.message.Message.parse(test_reply), test_reply);
+
+    const Question = struct { name: []const u8, type: []const u8, class: []const u8 };
+    const Record = struct { name: []const u8, type: []const u8, class: []const u8, ttl: u32, data: []const u8 };
+    const Header = struct { opcode: []const u8, rcode: []const u8 };
+    const parsed = try std.json.parseFromSlice(struct {
+        header: Header,
+        question: []const Question,
+        answer: []const Record,
+        authority: []const Record,
+    }, testing.allocator, aw.written(), .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+
+    try testing.expectEqualDeep(Header{ .opcode = "OPCODE15", .rcode = "RCODE15" }, parsed.value.header);
+    try testing.expectEqualDeep(@as([]const Question, &.{.{ .name = "x", .type = "TYPE65280", .class = "CLASS4660" }}), parsed.value.question);
+    // The data is what the other formats print.
+    try testing.expectEqualDeep(@as([]const Record, &.{
+        .{ .name = "x", .type = "TYPE65280", .class = "CLASS4660", .ttl = 60, .data = "\\# 2 abcd" },
+        .{ .name = "x", .type = "txt", .class = "in", .ttl = 60, .data = "\"a\\\"\\\\\\027\"" },
+        .{ .name = "x", .type = "caa", .class = "in", .ttl = 60, .data = "0 issue \"\\\"b\"" },
+        .{ .name = "\\233\\\"", .type = "a", .class = "in", .ttl = 60, .data = "192.0.2.1" },
+    }), parsed.value.answer);
 }

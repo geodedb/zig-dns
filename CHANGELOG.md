@@ -32,6 +32,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `DnsCache.putNxdomainFromResponse` marks the denied name and the names below it, not the zone of the SOA; a SOA of a zone that cannot hold the name is ignored. An RRset is cached as long as its shortest TTL (SONNY-8428).
 - `ClientSubnet` keeps its address by value: `address` is `[16]u8` now. `encode` sets the bits after the prefix to zero (SONNY-8428).
 - The key tag of a generated ECDSA SIG(0) key is the tag of its DNSKEY record (SONNY-8428).
+- Types, classes, opcodes and response codes without a name are written as `TYPE<n>`, `CLASS<n>`, `OPCODE<n>` and `RCODE<n>` by `zdig` and in traces. New `Type.nameBuf`, `Class.nameBuf` and `types.valueName` (SONNY-8428).
+- `zdig +json` escapes record data and writes names like the other formats (SONNY-8428).
 
 ## [0.1.31] - 2026-12-21
 

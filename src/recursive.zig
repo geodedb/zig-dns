@@ -335,7 +335,8 @@ pub const RecursiveResolver = struct {
         // the canonical client-kind span for one full recursive
         // resolution from root downward. Internal sub-queries (one per
         // referral hop) share this single span.
-        var __obs_span = observability.startQuerySpan(self.allocator, @tagName(qtype), domain);
+        var qtype_buf: [types_mod.value_name_len]u8 = undefined;
+        var __obs_span = observability.startQuerySpan(self.allocator, qtype.nameBuf(&qtype_buf), domain);
         defer __obs_span.end(null);
         errdefer observability.endQuerySpan(__obs_span, false, "query failed");
 
@@ -2819,4 +2820,11 @@ test "SONNY-8428: lookups for the validation start at the closest known zone" {
 
 test {
     _ = @import("recursive_dnssec_test.zig");
+}
+
+test "SONNY-8428: a type without a name is no obstacle" {
+    var resolver = try RecursiveResolver.init(std.testing.allocator, .{});
+    defer resolver.deinit();
+    // Fails at the name, before anything is sent
+    try std.testing.expectError(error.InvalidName, resolver.resolve("example..com", Type.fromInt(65280)));
 }

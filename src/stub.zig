@@ -198,7 +198,8 @@ pub const StubResolver = struct {
         // Open a DNS query span. When `-Dwith_otel=false` the entire
         // block below compiles out (no-op `Span{}`); when on, this is
         // the canonical client-kind span for a stub-resolver query.
-        var __obs_span = observability.startQuerySpan(self.allocator, @tagName(qtype), domain);
+        var qtype_buf: [types_mod.value_name_len]u8 = undefined;
+        var __obs_span = observability.startQuerySpan(self.allocator, qtype.nameBuf(&qtype_buf), domain);
         defer __obs_span.end(null);
         errdefer observability.endQuerySpan(__obs_span, false, "query failed");
 
@@ -608,4 +609,22 @@ test "SONNY-8428: StubResolver returns an error reply without a question" {
         mock.rcode = rcode;
         try std.testing.expectError(error.NoResponse, resolver.resolve("example.com", .a));
     }
+}
+
+test "SONNY-8428: StubResolver asks for types without a name" {
+    const allocator = std.testing.allocator;
+    var resolver = try StubResolver.initWithServer(allocator, "192.0.2.1");
+    defer resolver.deinit();
+    const Mock = struct {
+        fn respond(_: ?*anyopaque, query: []const u8, _: ServerAddress, alloc: std.mem.Allocator) anyerror![]u8 {
+            const reply = net.TestServer.Reply{};
+            var buf: [512]u8 = undefined;
+            return alloc.dupe(u8, reply.build(query, &buf));
+        }
+    };
+    resolver.setMockResponder(Mock.respond, null);
+
+    const msg = try resolver.resolve("example.com", Type.fromInt(65280));
+    defer allocator.free(msg.data);
+    try std.testing.expectEqual(header_mod.ResponseCode.no_error, msg.header.rcode);
 }
