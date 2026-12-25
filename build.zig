@@ -984,6 +984,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "clock", .module = clock_mod },
                 .{ .name = "random", .module = random_mod },
                 .{ .name = "cache_protection", .module = cache_protection_mod },
+                .{ .name = "transport_io", .module = transport_io_mod },
                 .{ .name = "net_compat", .module = net_compat_mod },
                 .{ .name = "observability", .module = observability_mod },
             },
