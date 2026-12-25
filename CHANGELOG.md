@@ -35,6 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Types, classes, opcodes and response codes without a name are written as `TYPE<n>`, `CLASS<n>`, `OPCODE<n>` and `RCODE<n>` by `zdig` and in traces. New `Type.nameBuf`, `Class.nameBuf` and `types.valueName` (SONNY-8428).
 - `zdig +json` escapes record data and writes names like the other formats (SONNY-8428).
 - Names and SOA numbers in RDATA are read only within the length of the record, and a name without its end is `error.UnexpectedEnd` (SONNY-8428).
+- `StubResolver` asks the next server after SERVFAIL, NOTIMP or REFUSED. If no server does better, the first such reply is the result (SONNY-8428).
 
 ## [0.1.31] - 2026-12-21
 

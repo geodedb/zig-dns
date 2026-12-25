@@ -87,7 +87,7 @@ pub const StubConfig = struct {
     /// Whether to use TCP if response is truncated
     use_tcp_on_truncation: bool = true,
 
-    /// Maximum UDP response size (for EDNS)
+    /// Not used yet: queries carry no EDNS record that announces it
     udp_payload_size: u16 = 4096,
 };
 
@@ -209,6 +209,11 @@ pub const StubResolver = struct {
         var query_buf: [message_mod.max_query_size]u8 = undefined;
         const query = try message_mod.buildQueryBuf(&query_buf, id, domain, qtype, qclass, true, false);
 
+        // The first reply of a server that could not answer. It is the result
+        // if no other server does better.
+        var server_error: ?Message = null;
+        errdefer if (server_error) |msg| self.allocator.free(msg.data);
+
         // Try each server
         for (self.config.servers) |server| {
             var attempt: u8 = 0;
@@ -250,17 +255,37 @@ pub const StubResolver = struct {
                         self.allocator.free(tcp_response);
                         continue;
                     }
+                    if (self.isServerError(tcp_msg, &server_error)) break;
+                    if (server_error) |other| self.allocator.free(other.data);
                     observability.endQuerySpan(__obs_span, true, "");
                     return tcp_msg;
                 }
 
+                if (self.isServerError(msg, &server_error)) break;
+                if (server_error) |other| self.allocator.free(other.data);
                 observability.endQuerySpan(__obs_span, true, "");
                 return msg;
             }
         }
 
+        if (server_error) |msg| {
+            observability.endQuerySpan(__obs_span, true, "");
+            return msg;
+        }
+
         observability.endQuerySpan(__obs_span, false, "no response");
         return error.NoResponse;
+    }
+
+    /// Whether the server could not or would not answer, which says nothing
+    /// about the name. Takes such a message: the first is kept in `first`.
+    fn isServerError(self: *Self, msg: Message, first: *?Message) bool {
+        switch (msg.header.rcode) {
+            .server_failure, .not_implemented, .refused => {},
+            else => return false,
+        }
+        if (first.* == null) first.* = msg else self.allocator.free(msg.data);
+        return true;
     }
 
     /// Send a query over UDP.
@@ -627,4 +652,42 @@ test "SONNY-8428: StubResolver asks for types without a name" {
     const msg = try resolver.resolve("example.com", Type.fromInt(65280));
     defer allocator.free(msg.data);
     try std.testing.expectEqual(header_mod.ResponseCode.no_error, msg.header.rcode);
+}
+
+test "SONNY-8428: StubResolver asks the next server after a server error" {
+    const allocator = std.testing.allocator;
+    const Mock = struct {
+        rcodes: [2]?u8,
+        asked: [2]u8 = .{ 0, 0 },
+        fn respond(ctx: ?*anyopaque, query: []const u8, server: ServerAddress, alloc: std.mem.Allocator) anyerror![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            const index = server.address.getPort() - 1;
+            self.asked[index] += 1;
+            const reply = net.TestServer.Reply{ .at = 3, .xor = self.rcodes[index] orelse return error.Timeout };
+            var buf: [512]u8 = undefined;
+            return alloc.dupe(u8, reply.build(query, &buf));
+        }
+    };
+    const servers = [_]ServerAddress{ try ServerAddress.fromIpv4("192.0.2.1", 1), try ServerAddress.fromIpv4("192.0.2.2", 2) };
+    var resolver = try StubResolver.init(allocator, .{ .servers = &servers });
+    defer resolver.deinit();
+
+    for ([_]struct { [2]?u8, u8, [2]u8 }{
+        .{ .{ 2, 0 }, 0, .{ 1, 1 } }, // SERVFAIL
+        .{ .{ 4, 0 }, 0, .{ 1, 1 } }, // NOTIMP
+        .{ .{ 5, 3 }, 3, .{ 1, 1 } }, // REFUSED
+        // No server does better: the first error is the result.
+        .{ .{ 5, 2 }, 5, .{ 1, 1 } },
+        .{ .{ 2, null }, 2, .{ 1, 2 } },
+        // An answer about the name is final.
+        .{ .{ 3, 0 }, 3, .{ 1, 0 } },
+    }) |case| {
+        const rcodes, const expected, const asked = case;
+        var mock = Mock{ .rcodes = rcodes };
+        resolver.setMockResponder(Mock.respond, &mock);
+        const msg = try resolver.resolve("example.com", .a);
+        defer allocator.free(msg.data);
+        try std.testing.expectEqual(expected, @intFromEnum(msg.header.rcode));
+        try std.testing.expectEqual(asked, mock.asked);
+    }
 }
