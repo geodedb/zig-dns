@@ -39,39 +39,8 @@ pub const TcpTransport = struct {
     fn queryImpl(ctx: *anyopaque, wire_req: []const u8, timeout_ms: u32) anyerror![]u8 {
         const self: *Self = @ptrCast(@alignCast(ctx));
 
-        const sock = try net.socket(
-            self.address.any.family,
-            std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK,
-            std.os.linux.IPPROTO.TCP,
-        );
-        defer net.close(sock);
-
-        // Connect
-        try io.connectWithTimeout(sock, self.address, timeout_ms);
-
-        // TCP DNS: 2-byte length prefix + payload as one write (GAP-0888).
-        // Bounds check (SEC-SCAN-04, CWE-681) lives in writeFramedWithTimeout.
-        try io.writeFramedWithTimeout(self.allocator, sock, wire_req, timeout_ms);
-
-        // Read response length
-        var resp_len_buf: [2]u8 = undefined;
-        try io.readExactWithTimeout(sock, &resp_len_buf, timeout_ms);
-        const resp_len = std.mem.readInt(u16, &resp_len_buf, .big);
-        if (resp_len == 0 or resp_len > max_message_size) {
-            return error.MessageTooLarge;
-        }
-
-        // Read response
-        const response = try self.allocator.alloc(u8, resp_len);
+        const response = try io.exchangeTcp(self.allocator, self.address, wire_req, timeout_ms);
         errdefer self.allocator.free(response);
-
-        var total_read: usize = 0;
-        while (total_read < resp_len) {
-            const n = try io.readWithTimeout(sock, response[total_read..], timeout_ms);
-            if (n == 0) return error.ConnectionClosed;
-            total_read += n;
-        }
-
         if (!message_mod.isReplyTo(response, wire_req)) return error.ResponseMismatch;
         return response;
     }
@@ -85,8 +54,6 @@ pub const TcpTransport = struct {
         .close = closeImpl,
     };
 };
-
-const max_message_size: usize = 65535;
 
 test "TcpTransport init" {
     const allocator = std.testing.allocator;

@@ -577,8 +577,9 @@ pub const PipelinedBatch = struct {
     }
 
     /// Execute all queries in the batch
-    /// Uses poll-based timeout to avoid blocking indefinitely on reads/writes.
+    /// The timeout covers the whole batch.
     pub fn execute(self: *Self, fd: std.posix.fd_t, timeout_ms: u32) !void {
+        const deadline = io.Deadline.init(timeout_ms);
         // Send all queries with TCP length prefixes coalesced into a single
         // buffer and one write (GAP-0888): N pipelined frames previously
         // cost 2N segments/syscalls under TCP_NODELAY.
@@ -597,7 +598,7 @@ pub const PipelinedBatch = struct {
                 @memcpy(send_buf[pos + 2 ..][0..q.wire_data.len], q.wire_data);
                 pos += 2 + q.wire_data.len;
             }
-            try io.writeAllWithTimeout(fd, send_buf, timeout_ms);
+            try io.writeAllWithTimeout(fd, send_buf, try deadline.remaining());
         }
 
         // Forget the results of an earlier execute().
@@ -612,7 +613,7 @@ pub const PipelinedBatch = struct {
         // them to the open queries by ID and question. After a failed read the
         // position in the stream is lost, so the error applies to every open query.
         for (0..self.queries.items.len) |_| {
-            const response = self.readResponse(fd, timeout_ms) catch |err| return self.failOpenQueries(err);
+            const response = io.readFramed(self.allocator, fd, deadline) catch |err| return self.failOpenQueries(err);
             const q = for (self.queries.items) |*q| {
                 if (!q.completed and message_mod.isReplyTo(response, q.wire_data)) break q;
             } else {
@@ -622,19 +623,6 @@ pub const PipelinedBatch = struct {
             q.response = response;
             q.completed = true;
         }
-    }
-
-    /// Read one length-prefixed response. The caller owns the result.
-    fn readResponse(self: *Self, fd: std.posix.fd_t, timeout_ms: u32) ![]u8 {
-        var resp_len_buf: [2]u8 = undefined;
-        try io.readExactWithTimeout(fd, &resp_len_buf, timeout_ms);
-        const resp_len = std.mem.readInt(u16, &resp_len_buf, .big);
-        if (resp_len == 0 or resp_len > max_message_size) return error.MessageTooLarge;
-
-        const response = try self.allocator.alloc(u8, resp_len);
-        errdefer self.allocator.free(response);
-        try io.readExactWithTimeout(fd, response, timeout_ms);
-        return response;
     }
 
     fn failOpenQueries(self: *Self, err: anyerror) void {
@@ -676,57 +664,44 @@ pub const PooledTcpTransport = struct {
         };
     }
 
-    /// Send a single query
+    /// Send a single query. The timeout covers the whole exchange.
     pub fn query(self: *Self, wire_req: []const u8, timeout_ms: u32) ![]u8 {
+        const deadline = io.Deadline.init(timeout_ms);
         var handle = try self.pool.acquire(self.server_key, timeout_ms);
         errdefer self.pool.release(handle, false, 0, 0);
 
         // Only connect if the socket hasn't completed its TCP handshake yet.
         // Reused pooled connections are already connected.
         if (!handle.is_connected) {
-            try io.connectWithTimeout(handle.fd, self.address, timeout_ms);
+            try io.connectWithTimeout(handle.fd, self.address, try deadline.remaining());
             self.pool.markConnected(&handle);
         }
 
         // Send query with TCP length prefix + payload as one write
         // (GAP-0888). Bounds check (SEC-SCAN-04, CWE-681) lives in
         // writeFramedWithTimeout.
-        try io.writeFramedWithTimeout(self.allocator, handle.fd, wire_req, timeout_ms);
+        try io.writeFramedWithTimeout(self.allocator, handle.fd, wire_req, try deadline.remaining());
 
-        // Read response length
-        var resp_len_buf: [2]u8 = undefined;
-        try io.readExactWithTimeout(handle.fd, &resp_len_buf, timeout_ms);
-        const resp_len = std.mem.readInt(u16, &resp_len_buf, .big);
-        if (resp_len == 0 or resp_len > max_message_size) {
-            return error.MessageTooLarge;
-        }
-
-        // Read response
-        const response = try self.allocator.alloc(u8, resp_len);
+        const response = try io.readFramed(self.allocator, handle.fd, deadline);
         errdefer self.allocator.free(response);
-
-        var total_read: usize = 0;
-        while (total_read < resp_len) {
-            const n = try io.readWithTimeout(handle.fd, response[total_read..], timeout_ms);
-            if (n == 0) return error.ConnectionClosed;
-            total_read += n;
-        }
 
         if (!message_mod.isReplyTo(response, wire_req)) return error.ResponseMismatch;
 
-        self.pool.release(handle, true, wire_req.len + 2, @as(u64, resp_len) + 2);
+        self.pool.release(handle, true, wire_req.len + 2, @as(u64, response.len) + 2);
         return response;
     }
 
     /// Send multiple queries with pipelining. The result has one response per
-    /// query, at the same index, whatever order the server answers in.
+    /// query, at the same index, whatever order the server answers in. The
+    /// timeout covers the whole batch.
     pub fn queryBatch(self: *Self, queries: []const []const u8, timeout_ms: u32) ![]?[]u8 {
+        const deadline = io.Deadline.init(timeout_ms);
         var handle = try self.pool.acquire(self.server_key, timeout_ms);
         errdefer self.pool.release(handle, false, 0, 0);
 
         // Only connect if the socket hasn't completed its TCP handshake yet.
         if (!handle.is_connected) {
-            try io.connectWithTimeout(handle.fd, self.address, timeout_ms);
+            try io.connectWithTimeout(handle.fd, self.address, try deadline.remaining());
             self.pool.markConnected(&handle);
         }
 
@@ -750,7 +725,7 @@ pub const PooledTcpTransport = struct {
                 @memcpy(send_buf[pos + 2 ..][0..q.len], q);
                 pos += 2 + q.len;
             }
-            try io.writeAllWithTimeout(handle.fd, send_buf, timeout_ms);
+            try io.writeAllWithTimeout(handle.fd, send_buf, try deadline.remaining());
             total_sent = send_total;
         }
 
@@ -766,24 +741,8 @@ pub const PooledTcpTransport = struct {
 
         // Receive all responses
         for (0..queries.len) |_| {
-            // Read response length
-            var resp_len_buf: [2]u8 = undefined;
-            try io.readExactWithTimeout(handle.fd, &resp_len_buf, timeout_ms);
-            const resp_len = std.mem.readInt(u16, &resp_len_buf, .big);
-            if (resp_len == 0 or resp_len > max_message_size) {
-                return error.MessageTooLarge;
-            }
-
-            // Read response
-            const response = try self.allocator.alloc(u8, resp_len);
+            const response = try io.readFramed(self.allocator, handle.fd, deadline);
             errdefer self.allocator.free(response);
-
-            var total_read: usize = 0;
-            while (total_read < resp_len) {
-                const n = try io.readWithTimeout(handle.fd, response[total_read..], timeout_ms);
-                if (n == 0) return error.ConnectionClosed;
-                total_read += n;
-            }
 
             // Responses may arrive in any order (RFC 7766 Section 6.2.1.1):
             // match them to the unanswered queries by ID and question.
@@ -792,7 +751,7 @@ pub const PooledTcpTransport = struct {
             } else return error.ResponseMismatch;
 
             slot.* = response;
-            total_recv += @as(u64, resp_len) + 2;
+            total_recv += @as(u64, response.len) + 2;
         }
 
         self.pool.release(handle, true, total_sent, total_recv);

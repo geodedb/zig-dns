@@ -136,17 +136,64 @@ pub fn readWithTimeout(sock: std.posix.socket_t, buffer: []u8, timeout_ms: u32) 
     }
 }
 
-/// Read exactly `buffer.len` bytes from a non-blocking socket with a timeout.
+/// Read exactly `buffer.len` bytes from a non-blocking socket. The timeout
+/// covers the whole read, not each part of it.
 ///
-/// Calls readWithTimeout repeatedly until the buffer is completely filled.
 /// Returns error.ConnectionClosed if the peer closes before all bytes arrive.
 pub fn readExactWithTimeout(sock: std.posix.socket_t, buffer: []u8, timeout_ms: u32) !void {
+    const deadline = Deadline.init(timeout_ms);
     var read_total: usize = 0;
     while (read_total < buffer.len) {
-        const n = try readWithTimeout(sock, buffer[read_total..], timeout_ms);
+        const n = try readWithTimeout(sock, buffer[read_total..], try deadline.remaining());
         if (n == 0) return error.ConnectionClosed;
         read_total += n;
     }
+}
+
+/// End of an operation that consists of several reads and writes.
+pub const Deadline = struct {
+    at_ms: i64,
+
+    pub fn init(timeout_ms: u32) Deadline {
+        return .{ .at_ms = timeMilli() + timeout_ms };
+    }
+
+    /// Milliseconds left, or error.Timeout if there are none.
+    pub fn remaining(self: Deadline) error{Timeout}!u32 {
+        const left = self.at_ms - timeMilli();
+        if (left <= 0) return error.Timeout;
+        return std.math.cast(u32, left) orelse std.math.maxInt(u32);
+    }
+};
+
+/// Read one TCP-framed DNS message (2-byte length, then the message) before
+/// `deadline`. Caller owns the result.
+pub fn readFramed(allocator: std.mem.Allocator, sock: std.posix.socket_t, deadline: Deadline) ![]u8 {
+    var length: [2]u8 = undefined;
+    try readExactWithTimeout(sock, &length, try deadline.remaining());
+    const message_len = std.mem.readInt(u16, &length, .big);
+    if (message_len == 0) return error.MessageTooLarge;
+
+    const message = try allocator.alloc(u8, message_len);
+    errdefer allocator.free(message);
+    try readExactWithTimeout(sock, message, try deadline.remaining());
+    return message;
+}
+
+/// Send one query over a new TCP connection and return the reply. The timeout
+/// covers the whole exchange. The reply is not compared with the query.
+/// Caller owns the result.
+pub fn exchangeTcp(allocator: std.mem.Allocator, address: net.Address, query: []const u8, timeout_ms: u32) ![]u8 {
+    const deadline = Deadline.init(timeout_ms);
+    const sock = try net.socket(
+        address.any.family,
+        std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK,
+        std.os.linux.IPPROTO.TCP,
+    );
+    defer net.close(sock);
+    try connectWithTimeout(sock, address, try deadline.remaining());
+    try writeFramedWithTimeout(allocator, sock, query, try deadline.remaining());
+    return readFramed(allocator, sock, deadline);
 }
 
 // ============================================================================
@@ -293,4 +340,25 @@ test "writeAllWithTimeout handles partial writes" {
     }
     try std.testing.expectEqual(data.len, total_read);
     try std.testing.expectEqualSlices(u8, &data, recv[0..total_read]);
+}
+
+/// Writes `bytes` one at a time, 10 ms apart, until the peer closes.
+fn testWriteSlowly(sock: std.posix.fd_t, bytes: []const u8) void {
+    for (bytes) |*byte| {
+        writeAllWithTimeout(sock, byte[0..1], 1000) catch return;
+        const pause = std.os.linux.timespec{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
+        _ = std.os.linux.nanosleep(&pause, null);
+    }
+}
+
+test "SONNY-8428: readExactWithTimeout limits the whole read" {
+    const pair = try testSocketPair();
+    const thread = try std.Thread.spawn(.{}, testWriteSlowly, .{ pair[0], "0123456789" ** 8 });
+    var buf: [80]u8 = undefined;
+    // Far longer than the pause between two bytes, shorter than all pauses.
+    const result = readExactWithTimeout(pair[1], &buf, 400);
+    _ = std.os.linux.close(pair[1]);
+    thread.join();
+    _ = std.os.linux.close(pair[0]);
+    try std.testing.expectError(error.Timeout, result);
 }

@@ -333,46 +333,7 @@ pub const StubResolver = struct {
 
     /// Send a query over TCP
     fn sendQueryTcp(self: *Self, query: []const u8, server: ServerAddress) ![]u8 {
-        const sock = try net.socket(
-            server.address.any.family,
-            std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK,
-            std.os.linux.IPPROTO.TCP,
-        );
-        defer net.close(sock);
-
-        try io.connectWithTimeout(sock, server.address, self.config.timeout_ms);
-
-        // TCP DNS messages are prefixed with 2-byte length
-        if (query.len > std.math.maxInt(u16)) return error.MessageTooLarge;
-        var length_prefix: [2]u8 = undefined;
-        std.mem.writeInt(u16, &length_prefix, @intCast(query.len), .big);
-
-        // Send length prefix and query
-        try io.writeAllWithTimeout(sock, &length_prefix, self.config.timeout_ms);
-        try io.writeAllWithTimeout(sock, query, self.config.timeout_ms);
-
-        // Read response length
-        var resp_len_buf: [2]u8 = undefined;
-        try io.readExactWithTimeout(sock, &resp_len_buf, self.config.timeout_ms);
-        const resp_len = std.mem.readInt(u16, &resp_len_buf, .big);
-        if (resp_len == 0 or resp_len > 65535) {
-            return error.MessageTooLarge;
-        }
-
-        // Read response
-        const response = try self.allocator.alloc(u8, resp_len);
-        errdefer self.allocator.free(response);
-
-        var total_read: usize = 0;
-        while (total_read < resp_len) {
-            const n = try io.readWithTimeout(sock, response[total_read..], self.config.timeout_ms);
-            if (n == 0) {
-                return error.ConnectionClosed;
-            }
-            total_read += n;
-        }
-
-        return response;
+        return io.exchangeTcp(self.allocator, server.address, query, self.config.timeout_ms);
     }
 };
 

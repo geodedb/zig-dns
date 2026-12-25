@@ -318,7 +318,7 @@ pub const ZoneTransferClient = struct {
         const start_time = timeMilli();
 
         // Connect via TCP (net_compat + transport_io, like the TCP transport;
-        // std.net was removed in Zig 0.16). Per-op timeouts replace SO_RCVTIMEO.
+        // std.net was removed in Zig 0.16). timeout_ms covers the whole transfer.
         const address = try net.Address.parseIp4(server_addr, port);
         const sock = try net.socket(
             address.any.family,
@@ -326,16 +326,17 @@ pub const ZoneTransferClient = struct {
             std.os.linux.IPPROTO.TCP,
         );
         defer net.close(sock);
-        try io.connectWithTimeout(sock, address, self.config.timeout_ms);
+        const deadline = io.Deadline.init(self.config.timeout_ms);
+        try io.connectWithTimeout(sock, address, try deadline.remaining());
 
         // Build, TSIG-sign (GAP-0868) and send AXFR query
         const query = try self.buildSignedTransferQuery(zone_name, .axfr);
         defer self.allocator.free(query.message);
 
-        try self.sendTcpMessage(sock, query.message);
+        try self.sendTcpMessage(sock, query.message, deadline);
 
         // Receive, verify and parse responses
-        var source = TcpMessageSource{ .client = self, .sock = sock };
+        var source = TcpMessageSource{ .client = self, .sock = sock, .deadline = deadline };
         return self.runAxfrTransfer(zone_name, &source, query.message, query.macSlice(), start_time);
     }
 
@@ -344,9 +345,10 @@ pub const ZoneTransferClient = struct {
     const TcpMessageSource = struct {
         client: *Self,
         sock: std.posix.socket_t,
+        deadline: io.Deadline,
 
         pub fn next(self: *TcpMessageSource) ![]u8 {
-            return self.client.receiveTcpMessage(self.sock);
+            return self.client.receiveTcpMessage(self.sock, self.deadline);
         }
     };
 
@@ -546,7 +548,8 @@ pub const ZoneTransferClient = struct {
             std.os.linux.IPPROTO.TCP,
         );
         defer net.close(sock);
-        try io.connectWithTimeout(sock, address, self.config.timeout_ms);
+        const deadline = io.Deadline.init(self.config.timeout_ms);
+        try io.connectWithTimeout(sock, address, try deadline.remaining());
 
         // Build, TSIG-sign (GAP-0868) and send IXFR query with SOA showing
         // our current serial
@@ -556,10 +559,10 @@ pub const ZoneTransferClient = struct {
         };
         defer self.allocator.free(query.message);
 
-        try self.sendTcpMessage(sock, query.message);
+        try self.sendTcpMessage(sock, query.message, deadline);
 
         // Receive response
-        const response = try self.receiveTcpMessage(sock);
+        const response = try self.receiveTcpMessage(sock, deadline);
         defer self.allocator.free(response);
 
         // SECURITY (GAP-0868): verify the response TSIG against the request
@@ -786,23 +789,23 @@ pub const ZoneTransferClient = struct {
         try buffer.append(self.allocator, 0); // Root label
     }
 
-    fn sendTcpMessage(self: *Self, sock: std.posix.socket_t, message: []const u8) !void {
+    fn sendTcpMessage(_: *Self, sock: std.posix.socket_t, message: []const u8, deadline: io.Deadline) !void {
         // TCP DNS uses 2-byte length prefix; message must fit in u16
         if (message.len > std.math.maxInt(u16)) return error.MessageTooLarge;
         var length_prefix: [2]u8 = undefined;
         std.mem.writeInt(u16, &length_prefix, @intCast(message.len), .big);
 
         // writeAllWithTimeout ensures all bytes are sent and bounds the write.
-        try io.writeAllWithTimeout(sock, &length_prefix, self.config.timeout_ms);
-        try io.writeAllWithTimeout(sock, message, self.config.timeout_ms);
+        try io.writeAllWithTimeout(sock, &length_prefix, try deadline.remaining());
+        try io.writeAllWithTimeout(sock, message, try deadline.remaining());
     }
 
-    fn receiveTcpMessage(self: *Self, sock: std.posix.socket_t) ![]u8 {
+    fn receiveTcpMessage(self: *Self, sock: std.posix.socket_t, deadline: io.Deadline) ![]u8 {
         // Read exactly 2 bytes for the length prefix. readExactWithTimeout
         // loops internally (a single read may return 1 byte on a slow link)
         // and returns error.ConnectionClosed on EOF (SEC-C33/QH-08).
         var length_buf: [2]u8 = undefined;
-        try io.readExactWithTimeout(sock, &length_buf, self.config.timeout_ms);
+        try io.readExactWithTimeout(sock, &length_buf, try deadline.remaining());
 
         const message_len = std.mem.readInt(u16, &length_buf, .big);
         if (message_len > self.config.buffer_size) {
@@ -813,7 +816,7 @@ pub const ZoneTransferClient = struct {
         const message = try self.allocator.alloc(u8, message_len);
         errdefer self.allocator.free(message);
 
-        try io.readExactWithTimeout(sock, message, self.config.timeout_ms);
+        try io.readExactWithTimeout(sock, message, try deadline.remaining());
 
         return message;
     }
