@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The timeout of a query over TCP, of a pipelined batch and of a zone transfer covers the whole operation, not each read (SONNY-8428).
 - The recursive resolver repeats a query over TCP when the reply has the TC bit (SONNY-8428).
 - `Client.resolve` in recursive mode returns the addresses of an alias target. `Client.lookupMX` returns only records of the queried name or its aliases (SONNY-8428).
+- `dnssec.Validator` builds the canonical form of RFC 4034 Section 6: names in RDATA uncompressed and in lower case, records without duplicates, DS owner in lower case. Signature times are compared as serial numbers. `verifyRrsigInMessage` takes the message that compressed names refer to (SONNY-8428).
 
 ## [0.1.31] - 2026-12-21
 

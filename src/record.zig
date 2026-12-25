@@ -79,7 +79,7 @@ pub const ResourceRecord = struct {
     /// Returns `error.InvalidOffset` if the computed offset would exceed
     /// the message buffer length, which indicates a violation of the
     /// aliasing invariant (e.g., `full_message` is not the original buffer).
-    fn rdataOffset(self: Self, full_message: []const u8, additional_offset: usize) !usize {
+    pub fn rdataOffset(self: Self, full_message: []const u8, additional_offset: usize) !usize {
         const rdata_addr = @intFromPtr(self.rdata.ptr);
         const msg_addr = @intFromPtr(full_message.ptr);
         // Guard: rdata must point within (or at the end of) full_message.
@@ -853,10 +853,12 @@ pub const ResourceRecord = struct {
         /// Offset to signature in rdata
         sig_offset: usize,
 
-        /// Check if signature is currently valid (not expired, not future)
+        /// Check if signature is currently valid (not expired, not future).
+        /// The times are serial numbers (RFC 4034 Section 3.1.5, RFC 1982).
         pub fn isValid(self: RrsigData, current_time: u32) bool {
-            return current_time >= self.sig_inception and
-                current_time <= self.sig_expiration;
+            const since_inception: i32 = @bitCast(current_time -% self.sig_inception);
+            const until_expiration: i32 = @bitCast(self.sig_expiration -% current_time);
+            return since_inception >= 0 and until_expiration >= 0;
         }
     };
 
@@ -1996,4 +1998,21 @@ test "ResourceRecord.parseSvcbIpv6Hint empty value" {
     defer allocator.free(hints);
 
     try std.testing.expectEqual(@as(usize, 0), hints.len);
+}
+
+test "SONNY-8428: RrsigData.isValid uses serial number arithmetic" {
+    var rrsig: ResourceRecord.RrsigData = undefined;
+    // From shortly before to shortly after the wrap of the 32-bit time
+    // (RFC 4034 Section 3.1.5).
+    rrsig.sig_inception = 0xffff_ff00;
+    rrsig.sig_expiration = 0x0000_0100;
+    try std.testing.expect(rrsig.isValid(0xffff_ff00));
+    try std.testing.expect(rrsig.isValid(0));
+    try std.testing.expect(rrsig.isValid(0x0000_0100));
+    try std.testing.expect(!rrsig.isValid(0xffff_feff));
+    try std.testing.expect(!rrsig.isValid(0x0000_0101));
+    // Expiration before inception is never valid.
+    rrsig.sig_inception = 200;
+    rrsig.sig_expiration = 100;
+    for ([_]u32{ 50, 100, 150, 200, 250 }) |now| try std.testing.expect(!rrsig.isValid(now));
 }

@@ -194,9 +194,10 @@ pub const Validator = struct {
             return false;
         }
 
-        // Compute digest of owner name + DNSKEY RDATA
+        // Compute digest of canonical owner name + DNSKEY RDATA
+        var owner_buf: [max_wire_name_len]u8 = undefined;
         const digest = computeDsDigest(
-            owner_name,
+            try canonicalName(&owner_buf, .{ .labels = owner_name, .wire_length = owner_name.len }, null),
             dnskey_rdata,
             ds.digest_type,
         ) orelse return error.UnsupportedAlgorithm;
@@ -357,12 +358,36 @@ pub const Validator = struct {
     // RRSIG Signature Validation (RFC 4034 Section 3)
     // =========================================================================
 
-    /// Verify an RRSIG signature over an RRset
+    /// Verify an RRSIG signature over an RRset whose names are uncompressed.
+    /// A compressed name is error.InvalidData; see verifyRrsigInMessage.
     pub fn verifyRrsig(
         self: *Validator,
         rrsig: RrsigData,
         rrset: []const ResourceRecord,
         dnskey: DnskeyData,
+    ) ValidationError!bool {
+        return self.verifyCanonical(rrsig, rrset, dnskey, null);
+    }
+
+    /// Verify an RRSIG signature over an RRset parsed from `message`, which is
+    /// needed to resolve compressed names. The RRset is brought into canonical
+    /// form first (RFC 4034 Section 6).
+    pub fn verifyRrsigInMessage(
+        self: *Validator,
+        rrsig: RrsigData,
+        rrset: []const ResourceRecord,
+        dnskey: DnskeyData,
+        message: []const u8,
+    ) ValidationError!bool {
+        return self.verifyCanonical(rrsig, rrset, dnskey, message);
+    }
+
+    fn verifyCanonical(
+        self: *Validator,
+        rrsig: RrsigData,
+        rrset: []const ResourceRecord,
+        dnskey: DnskeyData,
+        message: ?[]const u8,
     ) ValidationError!bool {
         // Check signature validity period
         if (!rrsig.isValid(self.current_time)) {
@@ -378,8 +403,9 @@ pub const Validator = struct {
         // against the owner-name label count and reconstruct the canonical
         // wildcard owner when the RRset was synthesized from a wildcard.
         if (rrset.len == 0) return error.InvalidData;
-        const owner_labels = countRrsigOwnerLabels(rrset[0].name.labels) catch
-            return error.InvalidData;
+        var owner_buf: [max_wire_name_len]u8 = undefined;
+        const owner = try canonicalName(&owner_buf, rrset[0].name, message);
+        const owner_labels = try countRrsigOwnerLabels(owner);
 
         // labels > owner label count: invalid signature (RFC 4035 S5.3.1).
         if (rrsig.labels > owner_labels) {
@@ -390,33 +416,26 @@ pub const Validator = struct {
         // Reconstruct the canonical owner "*." ++ rightmost rrsig.labels
         // labels and sign-verify over that name (RFC 4035 S5.3.2).
         var wildcard_buf: [max_wire_name_len]u8 = undefined;
-        const owner_override: ?[]const u8 = if (rrsig.labels < owner_labels)
-            buildWildcardOwner(&wildcard_buf, rrset[0].name.labels, rrsig.labels) catch
-                return error.InvalidData
+        const signed_owner = if (rrsig.labels < owner_labels)
+            try buildWildcardOwner(&wildcard_buf, owner, rrsig.labels)
         else
-            null;
+            owner;
 
         // Build the signed data: RRSIG RDATA (without signature) + canonical RRset
         var signed_data: std.ArrayList(u8) = .empty;
         defer signed_data.deinit(self.allocator);
 
-        // GAP-0890: Pre-compute the total signed-data size and reserve once,
-        // avoiding incremental reallocations across the ~10 append calls below.
-        // RRSIG fixed RDATA is 18 bytes; each RR contributes its owner name,
-        // 10 fixed bytes (type 2 + class 2 + TTL 4 + RDLENGTH 2), and RDATA.
-        // Name lengths use labels.len (+1 for a possibly-missing root byte),
-        // a tight upper bound on what appendCanonicalName emits.
+        // Reserve once (GAP-0890). Names and RDATA are at most a little longer
+        // than here, unless they are compressed.
         var reserve_size: usize = rrsig_fixed_rdata_len + rrsig.signer.labels.len + 1;
-        for (rrset) |rr| {
-            reserve_size += rr.name.labels.len + 1 + rr_fixed_header_len + rr.rdata.len;
-        }
+        for (rrset) |rr| reserve_size += signed_owner.len + rr_fixed_header_len + rr.rdata.len;
         try signed_data.ensureTotalCapacity(self.allocator, reserve_size);
 
         // Add RRSIG RDATA fields (RFC 4034 Section 3.1.8.1)
-        try self.appendRrsigRdata(&signed_data, rrsig);
+        try self.appendRrsigRdata(&signed_data, rrsig, message);
 
         // Add canonical RRset (with wildcard owner reconstruction when needed)
-        try self.appendCanonicalRrset(&signed_data, rrset, rrsig, owner_override);
+        try self.appendCanonicalRrset(&signed_data, rrset, rrsig, signed_owner, message);
 
         // Verify signature based on algorithm
         return self.verifySignature(
@@ -437,7 +456,7 @@ pub const Validator = struct {
     const rr_fixed_header_len: usize = 10;
 
     /// Append RRSIG RDATA fields (without signature) for signing
-    fn appendRrsigRdata(self: *Validator, data: *std.ArrayList(u8), rrsig: RrsigData) !void {
+    fn appendRrsigRdata(self: *Validator, data: *std.ArrayList(u8), rrsig: RrsigData, message: ?[]const u8) !void {
         const allocator = self.allocator;
 
         // Type covered (2 bytes)
@@ -462,62 +481,42 @@ pub const Validator = struct {
         try data.appendSlice(allocator, &std.mem.toBytes(std.mem.nativeToBig(u16, rrsig.key_tag)));
 
         // Signer's name (canonical wire format)
-        try appendCanonicalName(allocator, data, rrsig.signer);
+        var signer_buf: [max_wire_name_len]u8 = undefined;
+        try data.appendSlice(allocator, try canonicalName(&signer_buf, rrsig.signer, message));
     }
 
-    /// Append canonical RRset for signing (RFC 4034 Section 6.3).
-    ///
-    /// When `owner_override` is non-null (wildcard expansion, RFC 4035
-    /// Section 5.3.2), it is used as the canonical owner name for every RR
-    /// in place of the RR's actual owner name.
+    /// Append canonical RRset for signing (RFC 4034 Section 6.3): every RR with
+    /// `owner` as its name, sorted by canonical RDATA, without duplicates.
     fn appendCanonicalRrset(
         self: *Validator,
         data: *std.ArrayList(u8),
         rrset: []const ResourceRecord,
         rrsig: RrsigData,
-        owner_override: ?[]const u8,
+        owner: []const u8,
+        message: ?[]const u8,
     ) !void {
         const allocator = self.allocator;
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
 
-        // Sort RRs by RDATA in canonical wire-format order (RFC 4034 S6.3).
-        // Build a sorted index array to avoid mutating the input slice.
-        const sorted_indices = try allocator.alloc(usize, rrset.len);
-        defer allocator.free(sorted_indices);
-        for (sorted_indices, 0..) |*slot, i| {
-            slot.* = i;
-        }
-
-        std.mem.sort(usize, sorted_indices, rrset, struct {
-            fn lessThan(ctx: []const ResourceRecord, a: usize, b: usize) bool {
-                return std.mem.order(u8, ctx[a].rdata, ctx[b].rdata) == .lt;
+        const rdatas = try arena.allocator().alloc([]const u8, rrset.len);
+        for (rrset, rdatas) |rr, *rdata| rdata.* = try canonicalRdata(arena.allocator(), rr, message);
+        std.mem.sort([]const u8, rdatas, {}, struct {
+            fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.order(u8, a, b) == .lt;
             }
         }.lessThan);
 
-        for (sorted_indices) |idx| {
-            const rr = rrset[idx];
-
-            // Owner name (canonical, lowercase); use the reconstructed
-            // wildcard owner when the RRset was wildcard-expanded.
-            if (owner_override) |ow| {
-                try appendCanonicalName(allocator, data, .{ .labels = ow, .wire_length = ow.len });
-            } else {
-                try appendCanonicalName(allocator, data, rr.name);
-            }
-
-            // Type (2 bytes)
-            try data.appendSlice(allocator, &std.mem.toBytes(std.mem.nativeToBig(u16, @intFromEnum(rr.rtype))));
-
-            // Class (2 bytes)
-            try data.appendSlice(allocator, &std.mem.toBytes(std.mem.nativeToBig(u16, @intFromEnum(rr.class))));
-
-            // Original TTL from RRSIG (4 bytes)
-            try data.appendSlice(allocator, &std.mem.toBytes(std.mem.nativeToBig(u32, rrsig.original_ttl)));
-
-            // RDLENGTH (2 bytes)
-            try data.appendSlice(allocator, &std.mem.toBytes(std.mem.nativeToBig(u16, rr.rdlength)));
-
-            // RDATA (canonical form for names)
-            try data.appendSlice(allocator, rr.rdata);
+        for (rdatas, 0..) |rdata, i| {
+            if (i > 0 and std.mem.eql(u8, rdata, rdatas[i - 1])) continue;
+            var fixed: [rr_fixed_header_len]u8 = undefined;
+            std.mem.writeInt(u16, fixed[0..2], rrset[0].rtype.toInt(), .big);
+            std.mem.writeInt(u16, fixed[2..4], rrset[0].class.toInt(), .big);
+            std.mem.writeInt(u32, fixed[4..8], rrsig.original_ttl, .big);
+            std.mem.writeInt(u16, fixed[8..10], std.math.cast(u16, rdata.len) orelse return error.InvalidData, .big);
+            try data.appendSlice(allocator, owner);
+            try data.appendSlice(allocator, &fixed);
+            try data.appendSlice(allocator, rdata);
         }
     }
 
@@ -1108,33 +1107,74 @@ fn verifyRsa(
     }
 }
 
-/// Append canonical (lowercase) name to buffer
-fn appendCanonicalName(allocator: std.mem.Allocator, data: *std.ArrayList(u8), name_data: Name) !void {
-    // Convert name to canonical form (lowercase)
-    // For wire format names, we need to lowercase each label
-    const labels = name_data.labels;
-    var pos: usize = 0;
-    while (pos < labels.len) {
-        const label_len = labels[pos];
-        if (label_len == 0) {
-            try data.append(allocator, 0);
-            break;
-        }
-        if (label_len >= 0xC0) {
-            // Compression pointer - shouldn't appear in canonical form
-            break;
-        }
-
-        try data.append(allocator, label_len);
-        pos += 1;
-
-        var i: usize = 0;
-        while (i < label_len and pos + i < labels.len) : (i += 1) {
-            const c = labels[pos + i];
-            try data.append(allocator, if (c >= 'A' and c <= 'Z') c + 32 else c);
-        }
-        pos += label_len;
+/// Canonical form of a name (RFC 4034 Section 6.2): uncompressed, lower case.
+/// `message` resolves compression pointers; without it they are an error.
+pub fn canonicalName(buf: *[max_wire_name_len]u8, name: Name, message: ?[]const u8) error{InvalidData}![]const u8 {
+    if (name.compressed and message == null) return error.InvalidData;
+    var labels = Name.LabelIterator.init(name, message);
+    var len: usize = 0;
+    while (labels.next() catch return error.InvalidData) |label| {
+        if (label.len == 0 or label.len > name_module.max_label_length) return error.InvalidData;
+        if (len + 1 + label.len + 1 > buf.len) return error.InvalidData;
+        buf[len] = @intCast(label.len);
+        _ = std.ascii.lowerString(buf[len + 1 ..], label);
+        len += 1 + label.len;
     }
+    buf[len] = 0;
+    return buf[0 .. len + 1];
+}
+
+/// Where the names are that belong into canonical form: RFC 4034 Section 6.2
+/// as changed by RFC 6840 Section 5.1.
+const RdataNames = struct {
+    /// Bytes before the first name
+    prefix: usize = 0,
+    count: usize = 1,
+    /// Whether other data follows the last name
+    tail: bool = false,
+};
+
+fn rdataNames(rtype: Type) ?RdataNames {
+    return switch (rtype.toInt()) {
+        // NS, MD, MF, CNAME, MB, MG, MR, PTR, DNAME
+        2, 3, 4, 5, 7, 8, 9, 12, 39 => .{},
+        6 => .{ .count = 2, .tail = true }, // SOA
+        14, 17 => .{ .count = 2 }, // MINFO, RP
+        15, 18, 21, 36 => .{ .prefix = 2 }, // MX, AFSDB, RT, KX
+        24, 46 => .{ .prefix = 18, .tail = true }, // SIG, RRSIG
+        26 => .{ .prefix = 2, .count = 2 }, // PX
+        30 => .{ .tail = true }, // NXT
+        33 => .{ .prefix = 6 }, // SRV
+        35 => .{ .prefix = 4 }, // NAPTR, plus three character strings
+        else => null,
+    };
+}
+
+/// RDATA in canonical form: its names uncompressed and in lower case.
+fn canonicalRdata(arena: std.mem.Allocator, rr: ResourceRecord, message: ?[]const u8) ValidationError![]const u8 {
+    const names = rdataNames(rr.rtype) orelse return rr.rdata;
+    var pos = names.prefix;
+    if (rr.rtype == .naptr) {
+        for (0..3) |_| {
+            if (pos >= rr.rdata.len) return error.InvalidData;
+            pos += 1 + @as(usize, rr.rdata[pos]);
+        }
+    }
+    if (pos > rr.rdata.len) return error.InvalidData;
+
+    const base = if (message) |m| rr.rdataOffset(m, 0) catch return error.InvalidData else 0;
+    const data = (message orelse rr.rdata)[0 .. base + rr.rdata.len];
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(arena, rr.rdata[0..pos]);
+    for (0..names.count) |_| {
+        const name = Name.parse(data, base + pos) catch return error.InvalidData;
+        var buf: [max_wire_name_len]u8 = undefined;
+        try out.appendSlice(arena, try canonicalName(&buf, name, message));
+        pos += name.wire_length;
+    }
+    if (pos > rr.rdata.len or (pos < rr.rdata.len and !names.tail)) return error.InvalidData;
+    try out.appendSlice(arena, rr.rdata[pos..]);
+    return out.items;
 }
 
 /// Check if a name falls within an NSEC range
@@ -1654,34 +1694,13 @@ test "GAP-0057: nameInNsecRange compiles with []const u8 args" {
     try std.testing.expect(result);
 }
 
-test "GAP-0057: appendCanonicalName compiles with Name struct" {
-    const name = Name{
-        .labels = "\x07example\x03com\x00",
-        .wire_length = 13,
-    };
-
-    var data: std.ArrayList(u8) = .empty;
-    defer data.deinit(std.testing.allocator);
-
-    try appendCanonicalName(std.testing.allocator, &data, name);
-    try std.testing.expect(data.items.len > 0);
-    // Verify lowercase conversion
-    try std.testing.expectEqualSlices(u8, "\x07example\x03com\x00", data.items);
-}
-
-test "GAP-0057: appendCanonicalName lowercases uppercase labels" {
-    const name = Name{
-        .labels = "\x07EXAMPLE\x03COM\x00",
-        .wire_length = 13,
-    };
-
-    var data: std.ArrayList(u8) = .empty;
-    defer data.deinit(std.testing.allocator);
-
-    try appendCanonicalName(std.testing.allocator, &data, name);
-    try std.testing.expect(data.items.len > 0);
-    // Verify uppercase is lowered
-    try std.testing.expectEqualSlices(u8, "\x07example\x03com\x00", data.items);
+test "canonicalName: lower case, complete, uncompressed" {
+    var buf: [max_wire_name_len]u8 = undefined;
+    const upper = "\x07EXAMPLE\x03COM\x00";
+    try std.testing.expectEqualStrings("\x07example\x03com\x00", try canonicalName(&buf, .{ .labels = upper, .wire_length = upper.len }, null));
+    for ([_][]const u8{ "\xc0\x0c", "\x07example\xc0\x00", "\x07exam" }) |bad| {
+        try std.testing.expectError(error.InvalidData, canonicalName(&buf, .{ .labels = bad, .wire_length = bad.len }, null));
+    }
 }
 
 test "GAP-0057: validateChainOfTrust compiles with full_message parameter" {
@@ -2234,11 +2253,11 @@ fn buildTestSignedData(
     try data.appendSlice(allocator, &std.mem.toBytes(std.mem.nativeToBig(u32, rrsig.sig_expiration)));
     try data.appendSlice(allocator, &std.mem.toBytes(std.mem.nativeToBig(u32, rrsig.sig_inception)));
     try data.appendSlice(allocator, &std.mem.toBytes(std.mem.nativeToBig(u16, rrsig.key_tag)));
-    try appendCanonicalName(allocator, &data, rrsig.signer);
+    try data.appendSlice(allocator, rrsig.signer.labels);
 
     // Canonical RRset with the given owner name
     for (rrset) |rr| {
-        try appendCanonicalName(allocator, &data, .{ .labels = owner_wire, .wire_length = owner_wire.len });
+        try data.appendSlice(allocator, owner_wire);
         try data.appendSlice(allocator, &std.mem.toBytes(std.mem.nativeToBig(u16, @intFromEnum(rr.rtype))));
         try data.appendSlice(allocator, &std.mem.toBytes(std.mem.nativeToBig(u16, @intFromEnum(rr.class))));
         try data.appendSlice(allocator, &std.mem.toBytes(std.mem.nativeToBig(u32, rrsig.original_ttl)));
@@ -2639,4 +2658,75 @@ test "A9 (#298): SHA-1 DS digests are rejected unless explicitly allowed" {
     // Accepted only when SHA-1 is explicitly opted into.
     validator.allow_sha1_ds = true;
     try std.testing.expect(try validator.verifyDsMatch(dnskey, &dnskey_rdata, &owner_name, ds));
+}
+
+test "SONNY-8428: verifyRrsig uses the canonical form of the RRset" {
+    // Question example.com, then two equal MX records and one other in a
+    // non-canonical order. Owner and exchange names are compressed, in part
+    // with upper case.
+    const message = "\x00\x00\x84\x00\x00\x01\x00\x03\x00\x00\x00\x00" ++
+        "\x07Example\x03com\x00\x00\x0f\x00\x01" ++
+        "\xc0\x0c\x00\x0f\x00\x01\x00\x00\x00\x3c\x00\x07\x00\x0a\x02MX\xc0\x0c" ++
+        "\xc0\x0c\x00\x0f\x00\x01\x00\x00\x00\x3c\x00\x04\x00\x05\xc0\x0c" ++
+        "\xc0\x0c\x00\x0f\x00\x01\x00\x00\x00\x3c\x00\x07\x00\x0a\x02mx\xc0\x0c";
+    // Canonical RDATA, sorted, without the duplicate (RFC 4034 Section 6).
+    var low = "\x00\x05\x07example\x03com\x00".*;
+    var high = "\x00\x0a\x02mx\x07example\x03com\x00".*;
+    const owner = "\x07example\x03com\x00";
+    var canonical: [2]ResourceRecord = undefined;
+    for (&canonical, [_][]u8{ &low, &high }) |*rr, rdata| {
+        rr.* = makeTestARecord(owner, rdata);
+        rr.rtype = .mx;
+    }
+
+    var rrsig = RrsigData{
+        .type_covered = .mx,
+        .algorithm = .ed25519,
+        .labels = 2,
+        .original_ttl = 60,
+        .sig_expiration = 1_800_000_000,
+        .sig_inception = 1_600_000_000,
+        .key_tag = 1,
+        .signer = .{ .labels = owner, .wire_length = owner.len },
+        .signature = &.{},
+        .sig_offset = 0,
+    };
+    var signed = try buildTestSignedData(std.testing.allocator, rrsig, owner, &canonical);
+    defer signed.deinit(std.testing.allocator);
+    const kp = try TestEd25519.KeyPair.generateDeterministic([_]u8{0x51} ** 32);
+    const signature = (try kp.sign(signed.items, null)).toBytes();
+    rrsig.signature = &signature;
+    const pub_bytes = kp.public_key.toBytes();
+    const dnskey = DnskeyData{ .flags = .{ .raw = 0x0100 }, .protocol = 3, .algorithm = .ed25519, .public_key = &pub_bytes };
+
+    var rrset: [3]ResourceRecord = undefined;
+    var pos: usize = 12 + owner.len + 4;
+    for (&rrset) |*rr| {
+        rr.* = try ResourceRecord.parse(message, pos);
+        pos += rr.wire_length;
+    }
+    var validator = Validator.init(std.testing.allocator);
+    defer validator.deinit();
+    validator.setCurrentTime(1_700_000_000);
+    try std.testing.expect(try validator.verifyRrsigInMessage(rrsig, &rrset, dnskey, message));
+    // Compressed names cannot be read without the message.
+    try std.testing.expectError(error.InvalidData, validator.verifyRrsig(rrsig, &rrset, dnskey));
+}
+
+test "SONNY-8428: verifyDsMatch ignores the letter case of the owner" {
+    const owner = "\x07example\x03com\x00";
+    const rdata = "\x01\x01\x03\x0f" ++ "k" ** 32;
+    const digest = computeDsDigest(owner, rdata, .sha256).?;
+    const ds = DsData{
+        .key_tag = ResourceRecord.calculateKeyTag(rdata),
+        .algorithm = .ed25519,
+        .digest_type = .sha256,
+        .digest = digest[0..32],
+    };
+    const dnskey = DnskeyData{ .flags = .{ .raw = 0x0101 }, .protocol = 3, .algorithm = .ed25519, .public_key = rdata[4..] };
+    var validator = Validator.init(std.testing.allocator);
+    defer validator.deinit();
+    try std.testing.expect(try validator.verifyDsMatch(dnskey, rdata, owner, ds));
+    try std.testing.expect(try validator.verifyDsMatch(dnskey, rdata, "\x07eXAMPLE\x03Com\x00", ds));
+    try std.testing.expectError(error.InvalidData, validator.verifyDsMatch(dnskey, rdata, "\xc0\x0c", ds));
 }

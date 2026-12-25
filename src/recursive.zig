@@ -1367,7 +1367,7 @@ pub const RecursiveResolver = struct {
                 // Zone boundary: the validating key must belong to the
                 // zone named by the RRSIG signer field.
                 if (!dnsNamesEqual(signer_str, zone)) continue;
-                const ok = validator.verifyRrsig(sig_data, members, key) catch |err| switch (err) {
+                const ok = validator.verifyRrsigInMessage(sig_data, members, key, response) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     // Unverifiable algorithm (e.g. deprecated RSA/SHA-1):
                     // treated as insecure, not bogus.
@@ -2317,8 +2317,8 @@ test "GAP-0839: valid Ed25519 chain to configured trust anchor is secure; tamper
     try signed.append(allocator, 15); // algorithm: Ed25519
     try signed.append(allocator, 3); // labels
     try appendTestU32(&signed, allocator, 3600); // original TTL
-    try appendTestU32(&signed, allocator, 4_000_000_000); // expiration
-    try appendTestU32(&signed, allocator, 1); // inception
+    try appendTestU32(&signed, allocator, 3_800_000_000); // expiration
+    try appendTestU32(&signed, allocator, 1_700_000_000); // inception
     try appendTestU16(&signed, allocator, key_tag);
     try signed.appendSlice(allocator, signer);
     try signed.appendSlice(allocator, owner);
@@ -2338,8 +2338,8 @@ test "GAP-0839: valid Ed25519 chain to configured trust anchor is secure; tamper
     try rrsig_rdata.append(allocator, 15);
     try rrsig_rdata.append(allocator, 3);
     try appendTestU32(&rrsig_rdata, allocator, 3600);
-    try appendTestU32(&rrsig_rdata, allocator, 4_000_000_000);
-    try appendTestU32(&rrsig_rdata, allocator, 1);
+    try appendTestU32(&rrsig_rdata, allocator, 3_800_000_000);
+    try appendTestU32(&rrsig_rdata, allocator, 1_700_000_000);
     try appendTestU16(&rrsig_rdata, allocator, key_tag);
     try rrsig_rdata.appendSlice(allocator, signer);
     try rrsig_rdata.appendSlice(allocator, &sig_bytes);
@@ -2415,8 +2415,8 @@ fn buildTestRrsigOverA(
     try signed.append(allocator, 15); // algorithm: Ed25519
     try signed.append(allocator, labels);
     try appendTestU32(&signed, allocator, 3600); // original TTL
-    try appendTestU32(&signed, allocator, 4_000_000_000); // expiration
-    try appendTestU32(&signed, allocator, 1); // inception
+    try appendTestU32(&signed, allocator, 3_800_000_000); // expiration
+    try appendTestU32(&signed, allocator, 1_700_000_000); // inception
     try appendTestU16(&signed, allocator, key_tag);
     try signed.appendSlice(allocator, signer);
     try signed.appendSlice(allocator, owner_uncompressed);
@@ -2435,8 +2435,8 @@ fn buildTestRrsigOverA(
     try rrsig_rdata.append(allocator, 15);
     try rrsig_rdata.append(allocator, labels);
     try appendTestU32(&rrsig_rdata, allocator, 3600);
-    try appendTestU32(&rrsig_rdata, allocator, 4_000_000_000);
-    try appendTestU32(&rrsig_rdata, allocator, 1);
+    try appendTestU32(&rrsig_rdata, allocator, 3_800_000_000);
+    try appendTestU32(&rrsig_rdata, allocator, 1_700_000_000);
     try appendTestU16(&rrsig_rdata, allocator, key_tag);
     try rrsig_rdata.appendSlice(allocator, signer);
     try rrsig_rdata.appendSlice(allocator, &sig_bytes);
