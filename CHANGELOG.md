@@ -41,6 +41,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `Cache` with `max_entries` 0 stores nothing, and the recursive resolver caches RDATA with its names written out (SONNY-8428).
 - `Config.loadFile` and `Config.hasChanged` compile with Zig 0.16, and the Config keeps the text its values point to (SONNY-8428).
 - Records whose RDATA is longer than 65535 bytes with its names written out, and SOA records with extra data, are not cached; `ResourceRecord.expandRdata` returns `error.InvalidRdata` for them (SONNY-8428).
+- The lookups for the DNSSEC chain of trust are made without QNAME minimization, one for each label at most. If DS or DNSKEY records cannot be fetched, `resolve()` returns `error.DnssecLookupFailed`, with and without `dnssec_strict` (SONNY-8428).
 
 ## [0.1.31] - 2026-12-21
 

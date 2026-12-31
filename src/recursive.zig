@@ -107,7 +107,8 @@ pub const RecursiveConfig = struct {
     /// `dnssec_trust_anchors` down to the name asked. Every alias on the way
     /// is validated, and also replies without the name or the data. Bogus data
     /// is error.DnssecValidationFailed; ResolveResult.dnssec has the result
-    /// otherwise. The DS and DNSKEY lookups count against `max_queries`.
+    /// otherwise. The DS and DNSKEY lookups count against `max_queries`. If one
+    /// of them has no result, it is error.DnssecLookupFailed.
     dnssec: bool = false,
 
     /// Return error.DnssecValidationFailed for everything that is not proven
@@ -403,7 +404,7 @@ pub const RecursiveResolver = struct {
         while (true) {
             // Determine what to query based on QNAME minimization
             const total = labelCount(state.original_qname);
-            const is_full = !self.config.qname_minimization or
+            const is_full = !self.config.qname_minimization or !state.minimize or
                 labels >= total or minimized >= max_minimized_queries;
             const query_name = try self.getMinimizedQname(state.original_qname, if (is_full) total else labels - 1);
             defer self.allocator.free(query_name);
@@ -1135,6 +1136,7 @@ pub const RecursiveResolver = struct {
                 .deadline_ms = parent_state.deadline_ms,
                 .cuts = parent_state.cuts,
                 .follow_aliases = false,
+                .minimize = false,
             };
             defer child_state.deinit(self.resolver.allocator);
             defer parent_state.query_count = child_state.query_count;
@@ -1239,6 +1241,9 @@ const ResolutionState = struct {
     chain: ?*chain_mod.Chain = null,
     /// Weakest result of the validation so far
     dnssec: ?dnssec_mod.ValidationResult = null,
+    /// Whether QNAME minimization applies, if it is enabled. The lookups for
+    /// the chain of trust go down label by label anyway.
+    minimize: bool = true,
     /// If false, a reply with an alias is returned as it is.
     follow_aliases: bool = true,
 
@@ -2068,20 +2073,20 @@ test "GAP-0839: strict mode fails closed on response lacking valid RRSIG chain" 
     });
     defer strict_resolver.deinit();
     try std.testing.expectError(
-        error.DnssecValidationFailed,
+        error.DnssecLookupFailed,
         testValidate(&strict_resolver, response, msg),
     );
 
-    // Below a trust anchor unsigned data is bogus in permissive mode too.
+    // Below a trust anchor unsigned data is refused in permissive mode too.
     var permissive_resolver = try RecursiveResolver.init(allocator, .{
         .dnssec = true,
         .dnssec_trust_anchors = &anchors,
     });
     defer permissive_resolver.deinit();
-    try std.testing.expectError(error.DnssecValidationFailed, testValidate(&permissive_resolver, response, msg));
+    try std.testing.expectError(error.DnssecLookupFailed, testValidate(&permissive_resolver, response, msg));
 }
 
-test "GAP-0839: valid Ed25519 chain to configured trust anchor is secure; tampered is bogus" {
+test "GAP-0839: valid Ed25519 chain to configured trust anchor is secure; tampered is refused" {
     const allocator = std.testing.allocator;
 
     const kp = try TestEd25519.KeyPair.generateDeterministic([_]u8{0x21} ** 32);
@@ -2162,8 +2167,9 @@ test "GAP-0839: valid Ed25519 chain to configured trust anchor is secure; tamper
     const status = try testValidate(&resolver, response, msg);
     try std.testing.expectEqual(dnssec_mod.ValidationResult.secure, status.?);
 
-    // Tamper with the A record RDATA: the same chain must now be bogus and
-    // fail closed even in permissive mode.
+    // Tamper with the A record RDATA: the anchor no longer verifies it, and the
+    // other keys of the zone cannot be fetched. This must fail closed even in
+    // permissive mode.
     const tampered = try allocator.dupe(u8, response);
     defer allocator.free(tampered);
     // Last byte of the A record RDATA in the answer section
@@ -2177,7 +2183,7 @@ test "GAP-0839: valid Ed25519 chain to configured trust anchor is secure; tamper
     });
     defer permissive_resolver.deinit();
     try std.testing.expectError(
-        error.DnssecValidationFailed,
+        error.DnssecLookupFailed,
         testValidate(&permissive_resolver, tampered, tampered_msg),
     );
 }
@@ -2361,7 +2367,7 @@ test "GAP-0839 review: RRSIG signer outside owner ancestry is rejected" {
     });
     defer resolver.deinit();
 
-    try std.testing.expectError(error.DnssecValidationFailed, testValidate(&resolver, response, msg));
+    try std.testing.expectError(error.DnssecLookupFailed, testValidate(&resolver, response, msg));
 }
 
 test "GAP-0839 review: DNSKEY anchor with protocol != 3 is ignored" {
@@ -2810,7 +2816,7 @@ test "SONNY-8428: lookups for the validation start at the closest known zone" {
         .is_dnskey = true,
     }} });
     defer resolver.deinit();
-    try std.testing.expectError(error.DnssecValidationFailed, resolver.resolve("b.a.test", .a));
+    try std.testing.expectError(error.DnssecLookupFailed, resolver.resolve("b.a.test", .a));
     // Two referrals and the address; then DS of "b.a.test" from the servers of
     // "a.test".
     try std.testing.expectEqual(@as(usize, 4), test_query_count);

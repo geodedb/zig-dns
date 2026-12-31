@@ -90,6 +90,10 @@ const Reply = struct {
     name: []const u8,
     qtype: Type,
     rcode: u4 = 0,
+    /// The reply is also for all names below `name`.
+    below: bool = false,
+    /// There is no reply.
+    lost: bool = false,
     answer: []const Set = &.{},
     authority: []const Set = &.{},
 };
@@ -180,7 +184,10 @@ fn respond(query: []const u8, _: recursive.ServerAddress, allocator: std.mem.All
     var key_rdata: [2][]const u8 = undefined;
     const reply: Reply = blk: {
         for (replies) |reply| {
-            if (reply.qtype == question.qtype and std.mem.eql(u8, reply.name, name)) break :blk reply;
+            if (reply.qtype != question.qtype) continue;
+            if (!std.mem.eql(u8, reply.name, name) and !(reply.below and dnssec_mod.denial.isBelow(name, reply.name))) continue;
+            if (reply.lost) return allocator.alloc(u8, 0);
+            break :blk reply;
         }
         for ([_]Zone{ root, tld, example }, 0..) |zone, i| {
             if (!std.mem.eql(u8, zone.name, name)) continue;
@@ -509,4 +516,62 @@ test "SONNY-8428: strict mode refuses what is not proven, with a zone key as anc
         } else |err| try std.testing.expectEqual(error.DnssecValidationFailed, err);
     }
     try std.testing.expectEqual(@as(usize, 0), accepted);
+}
+
+test "SONNY-8428: a name many labels below its zone is validated" {
+    // 32 labels below "ip6.arpa", with another zone cut after 12 of them
+    const zone_name = "8.b.d.0.1.0.0.2.0.0.0.0.ip6.arpa";
+    const host_name = "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0." ++ zone_name;
+    const host = wire(host_name);
+    const ip6 = Zone{ .name = wire("ip6.arpa"), .seed = 40 };
+    const net48 = Zone{ .name = wire(zone_name), .seed = 50 };
+    var key_buf: [2][2][36]u8 = undefined;
+    var key_rdata: [2][2][]const u8 = undefined;
+    // The names between the cuts have no records.
+    try expectOutcome(&.{
+        .{ .name = host, .qtype = .ptr, .answer = &.{.{ .owner = host, .rtype = .ptr, .rdata = &.{www}, .by = net48 }} },
+        .{ .name = ip6.name, .qtype = .dnskey, .answer = &.{keySet(ip6, &key_buf[0], &key_rdata[0])} },
+        .{ .name = net48.name, .qtype = .dnskey, .answer = &.{keySet(net48, &key_buf[1], &key_rdata[1])} },
+        .{ .name = ip6.name, .qtype = .ds, .answer = &.{.{ .owner = ip6.name, .rtype = .ds, .rdata = &.{&ip6.ds()}, .by = root }} },
+        .{ .name = net48.name, .qtype = .ds, .answer = &.{.{ .owner = net48.name, .rtype = .ds, .rdata = &.{&net48.ds()}, .by = ip6 }} },
+        .{ .name = wire("arpa"), .qtype = .ds, .authority = &.{.{ .owner = root.name, .rtype = .nsec, .rdata = &.{nsec("ip6.arpa", &.{ .ns, .soa, .rrsig, .nsec })}, .by = root }} },
+        .{ .name = host, .qtype = .ds, .authority = &.{.{ .owner = host, .rtype = .nsec, .rdata = &.{nsec(zone_name, &.{ .ptr, .rrsig, .nsec })}, .by = net48 }} },
+        .{ .name = net48.name, .below = true, .qtype = .ds, .authority = &.{.{ .owner = net48.name, .rtype = .nsec, .rdata = &.{nsec(host_name, &.{ .ns, .soa, .rrsig, .nsec })}, .by = net48 }} },
+        .{ .name = ip6.name, .below = true, .qtype = .ds, .authority = &.{.{ .owner = ip6.name, .rtype = .nsec, .rdata = &.{nsec(zone_name, &.{ .ns, .soa, .rrsig, .nsec })}, .by = ip6 }} },
+    }, host_name, .ptr, .success, .secure);
+    // 11 for the name itself, one DS lookup for each of the 14 labels of the zone
+    // that signed the answer, 3 DNSKEY
+    try std.testing.expectEqual(@as(usize, 11 + 14 + 3), query_count);
+}
+
+test "SONNY-8428: a failed lookup for the chain of trust has its own error" {
+    const answer = Reply{ .name = www, .qtype = .a, .answer = &.{addressOf(www, example)} };
+    for ([_]bool{ false, true }) |strict| {
+        for ([_]Reply{
+            .{ .name = www, .qtype = .ds, .lost = true },
+            .{ .name = example.name, .qtype = .ds, .lost = true },
+            .{ .name = example.name, .qtype = .ds, .rcode = 2 },
+            .{ .name = example.name, .qtype = .dnskey, .lost = true },
+            .{ .name = root.name, .qtype = .dnskey, .lost = true },
+        }) |failed| {
+            // A name that is not signed looks the same to the resolver.
+            const unsigned = Reply{ .name = www, .qtype = .a, .answer = &.{addressOf(www, null)} };
+            try std.testing.expectError(error.DnssecLookupFailed, resolve(strict, &.{ failed, unsigned }, "www.example.test", .a));
+            // The DS record of the host itself is not needed if there is a signature.
+            if (failed.name.ptr == www.ptr) continue;
+            try std.testing.expectError(error.DnssecLookupFailed, resolve(strict, &.{ failed, answer }, "www.example.test", .a));
+        }
+    }
+
+    // The anchor is one key of the zone, but the other one signed the answer.
+    const key = example.dnskey(true);
+    const config = RecursiveConfig{ .dnssec = true, .dnssec_trust_anchors = &.{.{
+        .zone = "example.test",
+        .key_tag = calculateKeyTag(&key),
+        .algorithm = .ed25519,
+        .digest_type = null,
+        .data = &key,
+        .is_dnskey = true,
+    }} };
+    try std.testing.expectError(error.DnssecLookupFailed, resolveWith(config, &.{ .{ .name = example.name, .qtype = .dnskey, .lost = true }, answer }, "www.example.test", .a));
 }

@@ -43,9 +43,14 @@ const max_section_records = 256;
 pub const Fetcher = struct {
     context: *anyopaque,
     /// Reply to a question, allocated with the given allocator. Null if there
-    /// is none, or if it has an error code.
+    /// is none within the limits of the resolution, or if it has an error code.
     fetch: *const fn (context: *anyopaque, name: []const u8, qtype: Type, allocator: Allocator) error{OutOfMemory}!?[]const u8,
 };
+
+/// DnssecLookupFailed: there is no reply with the DS or DNSKEY records that are
+/// needed, so nothing can be said about the data. It must not be used, because
+/// everyone who can suppress a reply can cause this.
+pub const Error = error{ OutOfMemory, DnssecLookupFailed };
 
 /// What a reply says about the name asked.
 pub const ReplyKind = enum { answer, alias, no_name, no_data };
@@ -118,7 +123,7 @@ pub const Chain = struct {
 
     /// Validate the part of `message` that is about `name`: its records, its
     /// alias, or the proof that it or its records do not exist.
-    pub fn validate(self: *Self, message: []const u8, name: Name, qtype: Type, kind: ReplyKind) error{OutOfMemory}!Status {
+    pub fn validate(self: *Self, message: []const u8, name: Name, qtype: Type, kind: ReplyKind) Error!Status {
         var buf: [255]u8 = undefined;
         const owner = try self.arena.dupe(u8, canonicalName(&buf, name, null) catch return .bogus);
         const reply = try self.read(message) orelse return .bogus;
@@ -158,7 +163,7 @@ pub const Chain = struct {
     }
 
     /// Status of the RRset of `owner` in the answer section.
-    fn rrsetStatus(self: *Self, reply: Reply, owner: []const u8, rtype: Type) error{OutOfMemory}!Status {
+    fn rrsetStatus(self: *Self, reply: Reply, owner: []const u8, rtype: Type) Error!Status {
         // An alias made from a DNAME record is not signed; the DNAME is.
         if (rtype == .cname) {
             if (try self.dnameOf(reply, owner)) |dname| return self.rrsetStatus(reply, dname, .dname);
@@ -178,7 +183,7 @@ pub const Chain = struct {
     }
 
     /// Status of data that no key proves: bogus if it should be signed.
-    fn statusWithoutProof(self: *Self, owner: []const u8, rtype: Type) error{OutOfMemory}!Status {
+    fn statusWithoutProof(self: *Self, owner: []const u8, rtype: Type) Error!Status {
         return switch (try self.locate(if (rtype == .ds) parent(owner) else owner)) {
             .secure, .bogus => .bogus,
             .insecure => .insecure,
@@ -188,7 +193,7 @@ pub const Chain = struct {
 
     /// Whether `zone` signed the RRset, and if it comes from a wildcard, that
     /// the reply proves that there is no closer match (RFC 4035 Section 5.3.4).
-    fn rrsetProof(self: *Self, reply: Reply, section: Section, owner: []const u8, rtype: Type, zone: *Zone) error{OutOfMemory}!Proof {
+    fn rrsetProof(self: *Self, reply: Reply, section: Section, owner: []const u8, rtype: Type, zone: *Zone) Error!Proof {
         var set: std.ArrayList(ResourceRecord) = .empty;
         for (section) |item| {
             if (item.rr.rtype == rtype and std.mem.eql(u8, item.owner, owner)) try set.append(self.arena, item.rr);
@@ -217,7 +222,7 @@ pub const Chain = struct {
     }
 
     /// Whether one of the keys of `zone` made this signature.
-    fn verify(self: *Self, zone: *Zone, sig: ResourceRecord.RrsigData, set: []const ResourceRecord, message: []const u8) error{OutOfMemory}!bool {
+    fn verify(self: *Self, zone: *Zone, sig: ResourceRecord.RrsigData, set: []const ResourceRecord, message: []const u8) Error!bool {
         if (try self.verifyWith(zone.keys, sig, set, message)) return true;
         if (zone.complete) return false;
         zone.complete = true;
@@ -240,7 +245,7 @@ pub const Chain = struct {
     }
 
     /// The NSEC and NSEC3 records in the authority section that `zone` signed.
-    fn denialOf(self: *Self, reply: Reply, zone: *Zone) error{OutOfMemory}!Denial {
+    fn denialOf(self: *Self, reply: Reply, zone: *Zone) Error!Denial {
         var denial = Denial.init(self.arena, zone.name);
         for (reply.authority, 0..) |item, i| {
             const rtype = item.rr.rtype;
@@ -285,7 +290,7 @@ pub const Chain = struct {
     }
 
     /// The zone with this name, if the chain of trust leads to it.
-    fn zoneNamed(self: *Self, name: []const u8) error{OutOfMemory}!?*Zone {
+    fn zoneNamed(self: *Self, name: []const u8) Error!?*Zone {
         return switch (try self.locate(name)) {
             .secure => |zone| if (std.mem.eql(u8, zone.name, name)) zone else null,
             else => null,
@@ -293,7 +298,7 @@ pub const Chain = struct {
     }
 
     /// Find the zone that contains `name`, one label after the other.
-    fn locate(self: *Self, name: []const u8) error{OutOfMemory}!Location {
+    fn locate(self: *Self, name: []const u8) Error!Location {
         var suffixes: [128][]const u8 = undefined;
         const count = labelCount(name);
         var rest = name;
@@ -320,7 +325,7 @@ pub const Chain = struct {
     }
 
     /// The zone with trust anchors of its own, if `name` is one.
-    fn anchoredZone(self: *Self, name: []const u8) error{OutOfMemory}!?Location {
+    fn anchoredZone(self: *Self, name: []const u8) Error!?Location {
         var keys: std.ArrayList(Key) = .empty;
         var ds_records: std.ArrayList(DsData) = .empty;
         var found = false;
@@ -354,8 +359,8 @@ pub const Chain = struct {
     }
 
     /// Whether `name`, one label below a name in `zone`, is in the same zone.
-    fn step(self: *Self, zone: *Zone, name: []const u8) error{OutOfMemory}!Location {
-        const message = try self.fetcher.fetch(self.fetcher.context, name, .ds, self.arena) orelse return .bogus;
+    fn step(self: *Self, zone: *Zone, name: []const u8) Error!Location {
+        const message = try self.fetcher.fetch(self.fetcher.context, name, .ds, self.arena) orelse return error.DnssecLookupFailed;
         const reply = try self.read(message) orelse return .bogus;
 
         if (has(reply.answer, name, .ds)) {
@@ -396,8 +401,8 @@ pub const Chain = struct {
 
     /// The keys of a zone, if its DNSKEY RRset is signed by a key that one of
     /// `ds_records` describes or that is in `trusted` (RFC 4035 Section 5.2).
-    fn fetchKeys(self: *Self, zone_name: []const u8, ds_records: []const DsData, trusted: []const Key) error{OutOfMemory}!?[]const Key {
-        const message = try self.fetcher.fetch(self.fetcher.context, zone_name, .dnskey, self.arena) orelse return null;
+    fn fetchKeys(self: *Self, zone_name: []const u8, ds_records: []const DsData, trusted: []const Key) Error!?[]const Key {
+        const message = try self.fetcher.fetch(self.fetcher.context, zone_name, .dnskey, self.arena) orelse return error.DnssecLookupFailed;
         const reply = try self.read(message) orelse return null;
 
         var keys: std.ArrayList(Key) = .empty;

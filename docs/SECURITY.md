@@ -173,8 +173,10 @@ DNSSEC validation is off by default. With `RecursiveConfig.dnssec = true` and at
 least one trust anchor, `RecursiveResolver` follows the chain of trust from the
 anchor to the zone of the name asked and validates the answer, every alias on
 the way, and the proof that a name or its records do not exist. Bogus data is
-`error.DnssecValidationFailed`. `ResolveResult.dnssec` has the result otherwise,
-and with `dnssec_strict` everything that is not secure is an error.
+`error.DnssecValidationFailed`. If the DS or DNSKEY records for the chain cannot
+be fetched, it is `error.DnssecLookupFailed`. `ResolveResult.dnssec` has the
+result otherwise, and with `dnssec_strict` everything that is not secure is an
+error.
 
 - Unsigned data below a trust anchor is bogus unless an insecure delegation is
   proven. Names outside of all anchors are insecure; without anchors every
